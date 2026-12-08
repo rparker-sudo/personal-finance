@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Personal Budget</title>
+  <link rel="stylesheet" href="styles.css">
+  <!-- Plaid Link must be loaded from Plaid's CDN (Plaid does not allow self-hosting it). -->
+  <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">Personal Budget</div>
+    <nav id="nav">
+      <a href="#overview">Overview</a>
+      <a href="#accounts">Accounts</a>
+      <a href="#transactions">Transactions</a>
+      <a href="#budgets">Budgets</a>
+      <a href="#income">Income</a>
+      <a href="#bonuses">Bonuses</a>
+      <a href="#rules">Rules</a>
+      <a href="#settings">Settings</a>
+    </nav>
+    <div id="env-badge" class="badge"></div>
+  </header>
+  <div id="banner"></div>
+  <main id="view" aria-live="polite"></main>
+  <dialog id="modal"><div id="modal-body"></div></dialog>
+  <div id="toast" role="status"></div>
+  <script src="app.js"></script>
+</body>
+</html>

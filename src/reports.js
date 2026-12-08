@@ -1,0 +1,211 @@
+'use strict';
+const { getSettings } = require('./db');
+const { expectedPaydays, payMonths, addDays } = require('./paySchedule');
+
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const pad = n => String(n).padStart(2, '0');
+const todayStr = () => new Date().toISOString().slice(0, 10);
+const r2 = n => Math.round((n || 0) * 100) / 100;
+
+function monthAdd(ym, n) {
+  let [y, m] = ym.split('-').map(Number);
+  m += n;
+  while (m > 12) { m -= 12; y++; }
+  while (m < 1) { m += 12; y--; }
+  return `${y}-${pad(m)}`;
+}
+
+// Live (non-duplicate) transactions joined with their category kind.
+const LIVE = `FROM transactions t JOIN categories c ON c.name = t.category WHERE t.duplicate_of IS NULL`;
+
+/** Per month: spending (expense categories, refunds net out), income by kind. */
+function monthlyTotals(db, fromMonth, toMonth) {
+  const rows = db.prepare(`SELECT substr(t.date, 1, 7) ym, c.kind, t.category, SUM(t.amount) total
+    ${LIVE} AND substr(t.date, 1, 7) BETWEEN ? AND ? GROUP BY ym, c.kind, t.category`).all(fromMonth, toMonth);
+  const months = {};
+  for (let m = fromMonth; m <= toMonth; m = monthAdd(m, 1)) months[m] = { month: m, spending: 0, paycheck: 0, bonus: 0, otherIncome: 0 };
+  for (const r of rows) {
+    const m = months[r.ym];
+    if (!m) continue;
+    if (r.kind === 'expense') m.spending -= r.total;
+    else if (r.kind === 'income') {
+      if (r.category === 'Paycheck') m.paycheck += r.total;
+      else if (r.category === 'Bank Bonus') m.bonus += r.total;
+      else m.otherIncome += r.total;
+    }
+  }
+  return Object.values(months).map(m => ({ ...m, spending: r2(m.spending), paycheck: r2(m.paycheck), bonus: r2(m.bonus), otherIncome: r2(m.otherIncome) }));
+}
+
+function overview(db) {
+  const accounts = db.prepare(`SELECT a.*, i.status item_status FROM accounts a LEFT JOIN items i ON i.id = a.item_id
+    WHERE a.hidden = 0 AND (a.item_id IS NULL OR i.status != 'removed') ORDER BY a.source DESC, a.institution_name, a.name`).all();
+  let cash = 0, credit = 0, other = 0;
+  for (const a of accounts) {
+    const b = a.current_balance || 0;
+    if (a.type === 'credit' || a.type === 'loan') credit += b;
+    else if (a.type === 'depository') cash += b;
+    else other += b;
+  }
+  const thisMonth = todayStr().slice(0, 7);
+  const trend = monthlyTotals(db, monthAdd(thisMonth, -11), thisMonth);
+  const topCategories = db.prepare(`SELECT t.category, -SUM(t.amount) spent ${LIVE} AND c.kind = 'expense'
+    AND substr(t.date, 1, 7) = ? GROUP BY t.category HAVING spent > 0 ORDER BY spent DESC LIMIT 8`).all(thisMonth)
+    .map(r => ({ ...r, spent: r2(r.spent) }));
+  const uncategorized = db.prepare(`SELECT COUNT(*) n FROM transactions WHERE duplicate_of IS NULL AND category = 'Uncategorized'`).get().n;
+  const needsLogin = db.prepare(`SELECT id, institution_name FROM items WHERE status = 'login_required'`).all();
+  const complete = trend.slice(0, -1); // the last 11 full months
+  const avgSpending = complete.length ? r2(complete.reduce((s, m) => s + m.spending, 0) / complete.length) : 0;
+  return {
+    accounts, totals: { cash: r2(cash), creditOwed: r2(credit), other: r2(other), netWorth: r2(cash + other - credit) },
+    trend, topCategories, uncategorized, needsLogin, thisMonth, avgMonthlySpending: avgSpending,
+  };
+}
+
+function budgetReport(db, month) {
+  const cats = db.prepare(`SELECT name FROM categories WHERE kind = 'expense' ORDER BY sort, name`).all().map(r => r.name);
+  const budgets = db.prepare('SELECT category, month, amount FROM budgets WHERE month IS NULL OR month = ?').all(month);
+  const actual = Object.fromEntries(db.prepare(`SELECT t.category, -SUM(t.amount) spent ${LIVE} AND c.kind = 'expense'
+    AND substr(t.date, 1, 7) = ? GROUP BY t.category`).all(month).map(r => [r.category, r.spent]));
+  const rows = cats.map(cat => {
+    const override = budgets.find(b => b.category === cat && b.month === month);
+    const def = budgets.find(b => b.category === cat && b.month === null);
+    const budget = override ? override.amount : def ? def.amount : null;
+    const spent = r2(actual[cat] || 0);
+    return { category: cat, budget, defaultBudget: def ? def.amount : null, isOverride: Boolean(override), spent,
+      remaining: budget === null ? null : r2(budget - spent) };
+  }).filter(r => r.budget !== null || r.spent !== 0);
+  const totalBudget = r2(rows.reduce((s, r) => s + (r.budget || 0), 0));
+  const totalSpent = r2(rows.reduce((s, r) => s + r.spent, 0));
+  const unbudgetedSpent = r2(rows.filter(r => r.budget === null).reduce((s, r) => s + r.spent, 0));
+  return { month, rows, totalBudget, totalSpent, unbudgetedSpent };
+}
+
+function incomeYearOf(dateYm, startMonth) {
+  const [y, m] = dateYm.split('-').map(Number);
+  return m >= startMonth ? y : y - 1;
+}
+
+/**
+ * Income on a 10-month pay schedule. Months with no expected paycheck (July/August by default) are
+ * labelled as such rather than flagged, and each year is shown as an annual total plus a 12-month average.
+ */
+function incomeReport(db) {
+  const settings = getSettings(db);
+  const start = parseInt(settings.income_year_start_month || '7', 10);
+  const pm = payMonths(settings);
+  const nowYm = todayStr().slice(0, 7);
+  const first = db.prepare(`SELECT MIN(substr(t.date, 1, 7)) m ${LIVE}`).get().m || nowYm;
+  const firstYear = incomeYearOf(first, start), lastYear = incomeYearOf(nowYm, start);
+  const nonPayMonthCount = 12 - pm.size;
+
+  const years = [];
+  for (let y = firstYear; y <= lastYear; y++) {
+    const from = `${y}-${pad(start)}`, to = monthAdd(from, 11);
+    const months = monthlyTotals(db, from, to).map(m => ({
+      ...m, payMonth: pm.has(Number(m.month.slice(5))), future: m.month > nowYm, current: m.month === nowYm,
+    }));
+    const paycheckTotal = r2(months.reduce((s, m) => s + m.paycheck, 0));
+    const spendingTotal = r2(months.reduce((s, m) => s + m.spending, 0));
+    const done = months.filter(m => m.month < nowYm);
+    const donePay = done.filter(m => m.payMonth && m.paycheck > 0);
+    const complete = to < nowYm;
+    const projectedPaycheckTotal = complete ? paycheckTotal
+      : donePay.length ? r2((donePay.reduce((s, m) => s + m.paycheck, 0) / donePay.length) * pm.size) : null;
+    years.push({
+      label: `${y}–${String((y + 1) % 100).padStart(2, '0')}`, from, to, complete, months,
+      paycheckTotal, projectedPaycheckTotal,
+      smoothedMonthly: projectedPaycheckTotal === null ? null : r2(projectedPaycheckTotal / 12),
+      bonusTotal: r2(months.reduce((s, m) => s + m.bonus, 0)),
+      otherIncomeTotal: r2(months.reduce((s, m) => s + m.otherIncome, 0)),
+      spendingTotal,
+      avgMonthlySpending: done.length ? r2(done.reduce((s, m) => s + m.spending, 0) / done.length) : null,
+    });
+  }
+
+  const last12 = monthlyTotals(db, monthAdd(nowYm, -12), monthAdd(nowYm, -1));
+  const avgSpend = r2(last12.reduce((s, m) => s + m.spending, 0) / 12);
+  const paycheck12 = r2(last12.reduce((s, m) => s + m.paycheck, 0));
+  return {
+    payMonths: [...pm].sort((a, b) => a - b), yearStartMonth: start, nonPayMonthCount,
+    trailing12: {
+      paycheck: paycheck12, smoothedMonthlyPaycheck: r2(paycheck12 / 12),
+      avgMonthlySpending: avgSpend,
+      // Money to set aside before the summer gap, and how much per paycheck month to get there.
+      summerReserveNeeded: r2(avgSpend * nonPayMonthCount),
+      setAsidePerPayMonth: pm.size ? r2((avgSpend * nonPayMonthCount) / pm.size) : 0,
+    },
+    years: years.reverse(),
+  };
+}
+
+const BONUS_STATUSES = ['planned', 'opened', 'dd_switched', 'requirements_met', 'bonus_posted', 'closed', 'forfeited'];
+
+/** Derived dates and the next action for one bonus. */
+function bonusInsights(db, b, settings, today = todayStr()) {
+  const out = { warnings: [], ddSwitchBy: null, qualifyingPaydays: [], safeCloseDate: null, ddSeen: null, nextAction: '' };
+  const active = !['closed', 'forfeited'].includes(b.status);
+  const needsDd = (b.dd_required_count || 0) > 0 && b.deadline_date;
+
+  if (needsDd) {
+    // A DD change usually takes one pay cycle: the first payday after you submit still goes to the old account.
+    // So you need (count + 1) paydays between submitting and the deadline. Summer months are skipped.
+    const from = b.opened_date && b.opened_date > today ? b.opened_date : today;
+    const paydays = expectedPaydays(settings, from, b.deadline_date);
+    const need = b.dd_required_count + 1;
+    if (paydays.length >= need) {
+      const lagPayday = paydays[paydays.length - need];
+      out.ddSwitchBy = addDays(lagPayday, -1);
+      out.qualifyingPaydays = paydays.slice(paydays.length - b.dd_required_count);
+    } else if (['planned', 'opened'].includes(b.status)) {
+      out.warnings.push(`Only ${paydays.length} expected paycheck(s) between ${from} and the ${b.deadline_date} deadline — ` +
+        `you need ${b.dd_required_count}, plus one pay cycle for the direct deposit switch to take effect. ` +
+        `No-paycheck months (${[...Array(12).keys()].map(i => i + 1).filter(m => !payMonths(settings).has(m)).map(m => MONTH_NAMES[m - 1]).join(', ')}) are excluded. ` +
+        `Consider your wife's paycheck, an ACH push that counts as DD at this bank, or waiting.`);
+    }
+    if (out.ddSwitchBy && ['planned', 'opened'].includes(b.status) && today > out.ddSwitchBy) {
+      out.warnings.push(`The switch-by date (${out.ddSwitchBy}) has passed. The DD requirement may not be met in time.`);
+    }
+  }
+  if (b.account_id) {
+    const since = b.opened_date || '0000-00-00';
+    const r = db.prepare(`SELECT COUNT(*) n, IFNULL(SUM(amount), 0) total FROM transactions
+      WHERE account_id = ? AND duplicate_of IS NULL AND amount > 0 AND category = 'Paycheck' AND date >= ?`).get(b.account_id, since);
+    out.ddSeen = { count: r.n, total: r2(r.total) };
+  }
+  const minOpen = b.opened_date && b.min_open_days ? addDays(b.opened_date, b.min_open_days) : null;
+  if (b.bonus_posted_date) out.safeCloseDate = minOpen && minOpen > b.bonus_posted_date ? minOpen : b.bonus_posted_date;
+
+  if (b.deadline_date && active && !['requirements_met', 'bonus_posted'].includes(b.status) && today > b.deadline_date) {
+    out.warnings.push('The deadline has passed and requirements are not marked as met.');
+  }
+
+  switch (b.status) {
+    case 'planned': out.nextAction = 'Open the account'; break;
+    case 'opened': out.nextAction = out.ddSwitchBy ? `Switch direct deposit by ${out.ddSwitchBy}` : 'Complete requirements'; break;
+    case 'dd_switched': out.nextAction = b.deadline_date ? `Watch for qualifying DD before ${b.deadline_date}` : 'Watch for qualifying DD'; break;
+    case 'requirements_met': out.nextAction = 'Switch DD back to main checking; wait for bonus to post'; break;
+    case 'bonus_posted':
+      out.nextAction = out.safeCloseDate && today < out.safeCloseDate ? `Keep open until ${out.safeCloseDate}` : 'Safe to close (move money out first)';
+      break;
+    default: out.nextAction = '—';
+  }
+  return out;
+}
+
+function bonusList(db) {
+  const settings = getSettings(db);
+  const rows = db.prepare(`SELECT b.*, a.name account_name FROM bonuses b LEFT JOIN accounts a ON a.id = b.account_id
+    ORDER BY CASE WHEN b.status IN ('closed', 'forfeited') THEN 1 ELSE 0 END, IFNULL(b.deadline_date, '9999'), b.id`).all();
+  const list = rows.map(b => ({ ...b, ...bonusInsights(db, b, settings) }));
+  // Bank bonuses are usually reported as interest income (1099-INT) — yearly totals for tax time.
+  const byYear = {};
+  for (const b of rows) if (b.bonus_posted_date && b.bonus_amount) {
+    const y = b.bonus_posted_date.slice(0, 4);
+    byYear[y] = r2((byYear[y] || 0) + b.bonus_amount);
+  }
+  const pending = r2(rows.filter(b => !['bonus_posted', 'closed', 'forfeited'].includes(b.status)).reduce((s, b) => s + (b.bonus_amount || 0), 0));
+  return { bonuses: list, postedByYear: byYear, pendingTotal: pending, statuses: BONUS_STATUSES };
+}
+
+module.exports = { overview, budgetReport, incomeReport, bonusList, bonusInsights, monthlyTotals, monthAdd, BONUS_STATUSES };

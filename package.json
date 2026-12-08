@@ -1,0 +1,21 @@
+{
+  "name": "personal-budget",
+  "version": "1.0.0",
+  "description": "Local-only personal budget app with Plaid (Trial) + CSV import",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "dotenv": "^18.0.10",
+    "express": "^4.22.3",
+    "plaid": "^52.0.0"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  }
+}
