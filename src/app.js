@@ -5,8 +5,10 @@ const { getSettings, setSetting, backupDb } = require('./db');
 const { slotStatus, precheckInstitutionName } = require('./slots');
 const csv = require('./csv');
 const { importCsvTransactions } = require('./ledger');
-const { reapplyRules, loadRules, categorize } = require('./categorize');
+const { reapplyRules, loadContext, categorize } = require('./categorize');
 const reports = require('./reports');
+const cashflow = require('./cashflow');
+const { insights } = require('./insights');
 
 const bankKey = s => String(s || '').trim().toLowerCase();
 const isDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
@@ -79,7 +81,11 @@ function createApp({ db, config, plaid }) {
     const a = db.prepare('SELECT * FROM accounts WHERE id = ?').get(+req.params.id);
     if (!a) throw bad('Unknown account');
     const b = req.body || {};
-    const fields = { owner: b.owner, is_churn: b.is_churn === undefined ? undefined : (b.is_churn ? 1 : 0), hidden: b.hidden === undefined ? undefined : (b.hidden ? 1 : 0) };
+    const day = v => (v === undefined ? undefined : v === '' || v === null ? null : Math.min(31, Math.max(1, parseInt(v, 10) || 1)));
+    const fields = { owner: b.owner, is_churn: b.is_churn === undefined ? undefined : (b.is_churn ? 1 : 0), hidden: b.hidden === undefined ? undefined : (b.hidden ? 1 : 0),
+      statement_close_day: day(b.statement_close_day), payment_due_day: day(b.payment_due_day),
+      pay_from_account_id: b.pay_from_account_id === undefined ? undefined : (b.pay_from_account_id ? +b.pay_from_account_id : null),
+      counts_as_cash: b.counts_as_cash === undefined ? undefined : (b.counts_as_cash === null || b.counts_as_cash === 'auto' ? null : (b.counts_as_cash ? 1 : 0)) };
     if (a.source === 'csv') Object.assign(fields, { name: b.name, institution_name: b.institution_name, mask: b.mask, type: b.type });
     if (a.source === 'csv' && b.current_balance !== undefined) {
       fields.current_balance = b.current_balance === '' || b.current_balance === null ? null : Number(b.current_balance);
@@ -167,14 +173,44 @@ function createApp({ db, config, plaid }) {
     }
     if (b.notes !== undefined) db.prepare('UPDATE transactions SET notes = ? WHERE id = ?').run(b.notes, t.id);
     if (b.unlock) {
-      db.prepare('UPDATE transactions SET category_locked = 0, category = ? WHERE id = ?').run(categorize(loadRules(db), t), t.id);
+      db.prepare('UPDATE transactions SET category_locked = 0, category = ? WHERE id = ?').run(categorize(loadContext(db), t), t.id);
     }
     if (b.notDuplicate) db.prepare('UPDATE transactions SET duplicate_of = NULL WHERE id = ?').run(t.id);
     return { ok: true, ruleId };
   }));
 
   // ---- Categories & rules ----
-  app.get('/api/categories', h(() => db.prepare('SELECT * FROM categories ORDER BY kind, sort, name').all()));
+  app.get('/api/categories', h(() => db.prepare(`SELECT c.*, (SELECT COUNT(*) FROM transactions t WHERE t.category = c.name) tx_count
+    FROM categories c ORDER BY c.archived, c.kind, c.sort, c.name`).all()));
+  // Rename, archive/unarchive, change kind or role. A rename carries over to transactions, budgets, rules and schedules.
+  app.put('/api/categories/:name', h(req => {
+    const old = req.params.name, b = req.body || {};
+    const cat = db.prepare('SELECT * FROM categories WHERE name = ?').get(old);
+    if (!cat) throw bad('Unknown category');
+    db.transaction(() => {
+      if (b.kind && ['income', 'expense', 'transfer'].includes(b.kind)) db.prepare('UPDATE categories SET kind = ? WHERE name = ?').run(b.kind, old);
+      if (b.role !== undefined) db.prepare('UPDATE categories SET role = ? WHERE name = ?').run(b.role || null, old);
+      if (b.archived !== undefined) {
+        if (b.archived && old === 'Uncategorized') throw bad('Uncategorized can\'t be archived');
+        db.prepare('UPDATE categories SET archived = ? WHERE name = ?').run(b.archived ? 1 : 0, old);
+      }
+      if (b.sort !== undefined) db.prepare('UPDATE categories SET sort = ? WHERE name = ?').run(+b.sort || 0, old);
+      const nn = b.newName && String(b.newName).trim();
+      if (nn && nn !== old) {
+        if (db.prepare('SELECT 1 FROM categories WHERE name = ?').get(nn)) throw bad(`"${nn}" already exists. Merge by moving transactions, then archive this one.`);
+        db.prepare('UPDATE categories SET name = ? WHERE name = ?').run(nn, old);
+        for (const t of ['transactions', 'budgets', 'rules', 'recurring', 'category_map']) db.prepare(`UPDATE ${t} SET category = ? WHERE category = ?`).run(nn, old);
+      }
+    })();
+  }));
+  app.get('/api/category-map', h(() => db.prepare('SELECT * FROM category_map ORDER BY plaid_code').all()));
+  app.put('/api/category-map', h(req => {
+    const { plaid_code, category } = req.body || {};
+    if (!plaid_code) throw bad('plaid_code required');
+    if (!category) db.prepare('DELETE FROM category_map WHERE plaid_code = ?').run(plaid_code);
+    else db.prepare('INSERT INTO category_map (plaid_code, category) VALUES (?, ?) ON CONFLICT(plaid_code) DO UPDATE SET category = excluded.category').run(plaid_code, category);
+    return { changed: reapplyRules(db) };
+  }));
   app.post('/api/categories', h(req => {
     const { name, kind } = req.body || {};
     if (!name || !['income', 'expense', 'transfer'].includes(kind)) throw bad('Name and kind (income/expense/transfer) required');
@@ -182,10 +218,11 @@ function createApp({ db, config, plaid }) {
   }));
   app.get('/api/rules', h(() => db.prepare('SELECT * FROM rules ORDER BY priority DESC, length(pattern) DESC, id').all()));
   app.post('/api/rules', h(req => {
-    const { pattern, category, match_type = 'contains', priority = 0 } = req.body || {};
+    const { pattern, category, match_type = 'contains', priority = 0, direction = null } = req.body || {};
     if (!pattern || !category) throw bad('Pattern and category required');
     if (match_type === 'regex') { try { new RegExp(pattern); } catch { throw bad('Invalid regular expression'); } }
-    const id = Number(db.prepare('INSERT INTO rules (pattern, match_type, category, priority) VALUES (?, ?, ?, ?)').run(pattern.trim(), match_type, category, +priority || 0).lastInsertRowid);
+    const id = Number(db.prepare('INSERT INTO rules (pattern, match_type, category, priority, direction) VALUES (?, ?, ?, ?, ?)')
+      .run(pattern.trim(), match_type, category, +priority || 0, ['in', 'out'].includes(direction) ? direction : null).lastInsertRowid);
     return { id, changed: reapplyRules(db) };
   }));
   app.put('/api/rules/:id', h(req => {
@@ -206,6 +243,62 @@ function createApp({ db, config, plaid }) {
     del.run(category, month);
     if (amount !== null && amount !== '' && amount !== undefined) db.prepare('INSERT INTO budgets (category, month, amount) VALUES (?, ?, ?)').run(category, month, Number(amount));
   }));
+
+  // ---- Bills, income sources, cash flow ----
+  const REC_FIELDS = ['direction', 'name', 'amount', 'amount_mode', 'frequency', 'anchor_date', 'second_day', 'active_months', 'account_id',
+    'pay_method', 'category', 'match_pattern', 'autopay', 'owner', 'active', 'notes', 'end_date'];
+  function cleanRecurring(b, isNew) {
+    const out = {};
+    for (const f of REC_FIELDS) {
+      if (b[f] === undefined) continue;
+      let v = b[f] === '' ? null : b[f];
+      if (['amount'].includes(f) && v !== null) v = Math.abs(Number(v));
+      if (['second_day', 'account_id'].includes(f) && v !== null) v = parseInt(v, 10);
+      if (['autopay', 'active'].includes(f)) v = v ? 1 : 0;
+      if (f === 'direction' && !['in', 'out'].includes(v)) throw bad('direction must be in or out');
+      if (f === 'frequency' && !cashflow.FREQUENCIES.includes(v)) throw bad('Unknown frequency');
+      if (f === 'pay_method' && !['cash', 'card'].includes(v)) throw bad('pay_method must be cash or card');
+      if ((f === 'anchor_date' || f === 'end_date') && v !== null && !isDate(v)) throw bad(`${f} must be YYYY-MM-DD`);
+      if (f === 'active_months' && v !== null && !/^(\d{1,2})(,\d{1,2})*$/.test(String(v))) throw bad('active_months must look like 1,2,3');
+      out[f] = v;
+    }
+    if (isNew) {
+      if (!out.name) throw bad('Name is required');
+      if (!out.anchor_date && out.frequency !== 'irregular') throw bad('Pick a date it happens (any one real due date or payday)');
+      if (!out.anchor_date) out.anchor_date = new Date().toISOString().slice(0, 10);
+    }
+    return out;
+  }
+  app.get('/api/recurring', h(() => {
+    const items = db.prepare(`SELECT r.*, a.name account_name, a.institution_name, a.type account_type FROM recurring r
+      LEFT JOIN accounts a ON a.id = r.account_id ORDER BY r.active DESC, r.direction, r.name`).all();
+    const today = new Date().toISOString().slice(0, 10);
+    return items.map(i => {
+      const recent = cashflow.scheduleWithStatus(db, i, cashflow.addDays(today, -40), cashflow.addDays(today, 400), today);
+      return { ...i, next: recent.find(o => o.date >= today && o.status === 'upcoming') || null, last: [...recent].reverse().find(o => o.transaction) || null };
+    });
+  }));
+  app.post('/api/recurring', h(req => {
+    const r = cleanRecurring(req.body || {}, true);
+    const cols = Object.keys(r);
+    return { id: Number(db.prepare(`INSERT INTO recurring (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).run(...cols.map(c => r[c])).lastInsertRowid) };
+  }));
+  app.put('/api/recurring/:id', h(req => {
+    const r = cleanRecurring(req.body || {}, false);
+    const cols = Object.keys(r);
+    if (cols.length) db.prepare(`UPDATE recurring SET ${cols.map(c => `${c} = ?`).join(', ')} WHERE id = ?`).run(...cols.map(c => r[c]), +req.params.id);
+  }));
+  app.delete('/api/recurring/:id', h(req => { db.prepare('DELETE FROM recurring WHERE id = ?').run(+req.params.id); }));
+  app.get('/api/recurring/suggestions', h(() => cashflow.suggestRecurring(db)));
+  app.get('/api/cashflow', h(req => cashflow.projection(db, { days: Math.min(Math.max(parseInt(req.query.days || '60', 10) || 60, 7), 180) })));
+  app.get('/api/calendar', h(req => {
+    const today = new Date().toISOString().slice(0, 10);
+    const from = isDate(req.query.from) ? req.query.from : cashflow.addDays(today, -7);
+    const to = isDate(req.query.to) ? req.query.to : cashflow.addDays(today, 45);
+    return cashflow.calendar(db, { from, to, today });
+  }));
+  app.get('/api/income/sources', h(() => cashflow.incomeBySource(db)));
+  app.get('/api/insights', h(() => insights(db)));
 
   // ---- Reports ----
   app.get('/api/overview', h(() => reports.overview(db)));

@@ -79,13 +79,40 @@ It never calls `/accounts/balance/get` (real-time Balance) or `/transactions/ref
 
 **Transactions**: change a category from the dropdown, and optionally create a "description contains…" rule in the same step. Hand-set categories (✎) are never overwritten by rules; ↺ hands one back to the rules.
 
-**Rules**: first match wins (priority, then longest pattern). With no matching rule, Plaid's category is used; unmatched CSV rows are Uncategorized. Make a rule mapping your district's payroll description to **Paycheck**.
+**Rules**: first match wins (priority, then longest pattern). A rule can apply only to money going out, only to money coming in, or both, so a refund doesn't land in a spending category. With no matching rule, Plaid's category is mapped to one of your categories; anything left is Uncategorized.
 
-**Categories**: *Transfer* and *Credit Card Payment* are transfer categories and are excluded from spending and income. Moving churn money between accounts or paying a card therefore isn't double-counted. Bonuses go in **Bank Bonus**, which is kept separate from salary.
+**Categories** (Settings): your own spending categories and income sources. You can add, rename (history follows the new name), archive (hidden from pickers, history kept) and restore them. Each income source is tracked separately. Roles:
+- **Paycheck**: counts as salary on the Income page and for bonus direct deposits.
+- **Reimbursable spending** and **Reimbursement**: compared with each other so you can see what you're still owed.
 
-**Budgets**: a monthly amount per category, plus optional one-month overrides.
+*Transfer* and *Credit Card Payment* (and any category you set to Transfer, such as Savings) are never counted as spending or income. Moving money between accounts or paying a card therefore isn't double-counted. Bonuses go in **Bank Bonus**, which is kept separate from salary.
 
-**Income**: built for a 10-month pay schedule. July and August are marked "no paycheck expected" instead of looking like missing income. Each Jul–Jun year shows total paychecks, a projected total for the year in progress, and the 12-month average. The page also shows the summer cushion you need and how much to set aside each paycheck month. Pay months, frequency, payday and year start are in **Settings**.
+**Budget**: laid out like a monthly budget sheet.
+- **Income** table: planned, received and difference per source, plus what each source's schedule expects that month. A biweekly source shows its 3-payday months.
+- **Expenses** table: planned, actual and difference per category.
+- Planned and actual net for the month.
+- "Planned / month" applies every month. "Just this month" overrides one month only, for example a 3-paycheck month, a holiday or a yearly bill. $0 means nothing is planned that month.
+
+**Cash & bills**:
+- **Spending cash** is your checking balance (savings and churn accounts are left out; change this per account).
+- **Owed on credit cards** counts card purchases the moment you make them. **Cash after cards** is what's really yours today.
+- **Safe to spend** is what's left before the next paycheck after bills and card payments due before then.
+- A 60-day projection adds each income source on its paydays, subtracts bills on their due dates, and subtracts each card's payment on its due date.
+- **Credit cards**: on each card, choose *Set days* and enter its statement closing day, its payment due day, and the account it's paid from. The app estimates the statement balance and amount due from your balance and transactions; charges after the closing date roll into the next due date.
+- **Bills** and **Income sources**: weekly, every 2 weeks, twice a month, monthly, quarterly, every 6 months, yearly, or irregular. You can also limit them to certain months. Each payment is matched by description or category and marked paid, late or missed. "Found in your transactions" suggests repeating charges and deposits you haven't set up yet.
+
+**Insights** (Overview and Budget):
+- categories over budget or on pace to go over, and budgets that are always over or always under
+- spending with no budget
+- last month's net, and reimbursements still owed
+- new and yearly subscriptions
+- 3-payday and no-payday months
+- low or negative projected cash, and card payments due soon
+- uncategorized transactions
+
+**Starting from your own budget**: drop a `budget-setup.json` file into `data/` and start the app. It's applied once and then renamed to `budget-setup.applied-<date>.json`. It creates your categories, budgets, income sources with schedules and rules, and archives the starter categories you don't use. The format is documented at the top of `src/setup.js`. After that, everything is managed in the app. Like everything else in `data/`, the file is gitignored.
+
+**Income**: a **By source** table shows each source month by month, with its 12-month total and average and what's expected next month. The page is also built for a 10-month pay schedule. July and August are marked "no paycheck expected" instead of looking like missing income. Each Jul–Jun year shows total paychecks, a projected total for the year in progress, and the 12-month average. The page also shows the summer cushion you need and how much to set aside each paycheck month. Pay months, frequency, payday and year start are in **Settings**.
 
 **Bonuses**: amount, DD count/total, other requirements, opened date, deadline, minimum days to keep open, posted date and status, with computed:
 - **Switch DD by**: assumes a DD change takes one pay cycle (the first payday after you submit still goes to the old account) and skips no-paycheck months. If too few paydays remain before the deadline, as with a summer deadline, you get a warning.
@@ -115,9 +142,12 @@ src/slots.js           slot counting + duplicate detection
 src/ledger.js          inserting Plaid/CSV transactions with dedupe
 src/csv.js             CSV parsing, date/amount parsing, mapping
 src/categorize.js      rules + Plaid category mapping
+src/cashflow.js        bills/income schedules, card statements, cash projection
+src/insights.js        budget insights
+src/setup.js           one-time budget-setup.json import
 src/paySchedule.js     paydays on a 10-month schedule
 src/reports.js         overview, budgets, income, bonus tracker
 src/app.js             HTTP API
 public/                the UI (plain HTML/CSS/JS, no build step)
-test/app.test.js       tests with a mocked Plaid client
+test/                  tests with a mocked Plaid client
 ```

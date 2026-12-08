@@ -1,5 +1,5 @@
 'use strict';
-const { getSettings } = require('./db');
+const { getSettings, paycheckCategories, inList } = require('./db');
 const { expectedPaydays, payMonths, addDays } = require('./paySchedule');
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -22,6 +22,7 @@ const LIVE = `FROM transactions t JOIN categories c ON c.name = t.category WHERE
 function monthlyTotals(db, fromMonth, toMonth) {
   const rows = db.prepare(`SELECT substr(t.date, 1, 7) ym, c.kind, t.category, SUM(t.amount) total
     ${LIVE} AND substr(t.date, 1, 7) BETWEEN ? AND ? GROUP BY ym, c.kind, t.category`).all(fromMonth, toMonth);
+  const pay = new Set(paycheckCategories(db));
   const months = {};
   for (let m = fromMonth; m <= toMonth; m = monthAdd(m, 1)) months[m] = { month: m, spending: 0, paycheck: 0, bonus: 0, otherIncome: 0 };
   for (const r of rows) {
@@ -29,7 +30,7 @@ function monthlyTotals(db, fromMonth, toMonth) {
     if (!m) continue;
     if (r.kind === 'expense') m.spending -= r.total;
     else if (r.kind === 'income') {
-      if (r.category === 'Paycheck') m.paycheck += r.total;
+      if (pay.has(r.category)) m.paycheck += r.total;
       else if (r.category === 'Bank Bonus') m.bonus += r.total;
       else m.otherIncome += r.total;
     }
@@ -63,22 +64,48 @@ function overview(db) {
 }
 
 function budgetReport(db, month) {
-  const cats = db.prepare(`SELECT name FROM categories WHERE kind = 'expense' ORDER BY sort, name`).all().map(r => r.name);
+  // Archived categories only show up when they still have activity that month.
+  const cats = db.prepare(`SELECT name, kind, role FROM categories WHERE kind IN ('expense', 'income')
+    AND (archived = 0 OR name IN (SELECT category FROM transactions WHERE substr(date, 1, 7) = ? AND duplicate_of IS NULL))
+    ORDER BY sort, name`).all(month);
   const budgets = db.prepare('SELECT category, month, amount FROM budgets WHERE month IS NULL OR month = ?').all(month);
-  const actual = Object.fromEntries(db.prepare(`SELECT t.category, -SUM(t.amount) spent ${LIVE} AND c.kind = 'expense'
-    AND substr(t.date, 1, 7) = ? GROUP BY t.category`).all(month).map(r => [r.category, r.spent]));
-  const rows = cats.map(cat => {
+  const actual = Object.fromEntries(db.prepare(`SELECT t.category, SUM(t.amount) total ${LIVE}
+    AND substr(t.date, 1, 7) = ? GROUP BY t.category`).all(month).map(r => [r.category, r.total]));
+  const planFor = cat => {
     const override = budgets.find(b => b.category === cat && b.month === month);
     const def = budgets.find(b => b.category === cat && b.month === null);
-    const budget = override ? override.amount : def ? def.amount : null;
-    const spent = r2(actual[cat] || 0);
-    return { category: cat, budget, defaultBudget: def ? def.amount : null, isOverride: Boolean(override), spent,
-      remaining: budget === null ? null : r2(budget - spent) };
+    return { budget: override ? override.amount : def ? def.amount : null, defaultBudget: def ? def.amount : null, isOverride: Boolean(override) };
+  };
+  const rows = cats.filter(c => c.kind === 'expense').map(c => {
+    const p = planFor(c.name);
+    const spent = r2(-(actual[c.name] || 0));
+    return { category: c.name, role: c.role, ...p, spent, remaining: p.budget === null ? null : r2(p.budget - spent) };
   }).filter(r => r.budget !== null || r.spent !== 0);
+
+  // Income by source: planned, received, and what the source's schedule expects this month.
+  const { occurrences } = require('./cashflow');
+  const schedules = db.prepare(`SELECT * FROM recurring WHERE direction = 'in' AND active = 1`).all();
+  const [yy, mm] = month.split('-').map(Number);
+  const monthEnd = `${month}-${pad(new Date(Date.UTC(yy, mm, 0)).getUTCDate())}`;
+  const incomeRows = cats.filter(c => c.kind === 'income').map(c => {
+    const p = planFor(c.name);
+    const received = r2(actual[c.name] || 0);
+    const sched = schedules.find(s => s.category === c.name);
+    const paydays = sched ? occurrences(sched, `${month}-01`, monthEnd).length : null;
+    return { category: c.name, role: c.role, ...p, received, diff: p.budget === null ? null : r2(received - p.budget),
+      paydays, expectedFromSchedule: sched ? r2(paydays * (sched.amount || 0)) : null };
+  }).filter(r => r.budget !== null || r.received !== 0 || r.paydays);
+
   const totalBudget = r2(rows.reduce((s, r) => s + (r.budget || 0), 0));
   const totalSpent = r2(rows.reduce((s, r) => s + r.spent, 0));
   const unbudgetedSpent = r2(rows.filter(r => r.budget === null).reduce((s, r) => s + r.spent, 0));
-  return { month, rows, totalBudget, totalSpent, unbudgetedSpent };
+  const income = {
+    rows: incomeRows,
+    totalPlanned: r2(incomeRows.reduce((s, r) => s + (r.budget || 0), 0)),
+    totalActual: r2(incomeRows.reduce((s, r) => s + r.received, 0)),
+  };
+  return { month, rows, totalBudget, totalSpent, unbudgetedSpent, income,
+    plannedNet: r2(income.totalPlanned - totalBudget), actualNet: r2(income.totalActual - totalSpent) };
 }
 
 function incomeYearOf(dateYm, startMonth) {
@@ -170,7 +197,7 @@ function bonusInsights(db, b, settings, today = todayStr()) {
   if (b.account_id) {
     const since = b.opened_date || '0000-00-00';
     const r = db.prepare(`SELECT COUNT(*) n, IFNULL(SUM(amount), 0) total FROM transactions
-      WHERE account_id = ? AND duplicate_of IS NULL AND amount > 0 AND category = 'Paycheck' AND date >= ?`).get(b.account_id, since);
+      WHERE account_id = ? AND duplicate_of IS NULL AND amount > 0 AND category IN ${inList(paycheckCategories(db))} AND date >= ?`).get(b.account_id, since);
     out.ddSeen = { count: r.n, total: r2(r.total) };
   }
   const minOpen = b.opened_date && b.min_open_days ? addDays(b.opened_date, b.min_open_days) : null;

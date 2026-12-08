@@ -1,13 +1,13 @@
 :root {
   --bg: #f6f6f4; --surface: #ffffff; --text: #191919; --text-2: #666666; --border: #e2e2de;
   --accent: #257de0; --accent-text: #ffffff; --muted-bar: #d6d6d2;
-  --good: #0a7d1d; --warn-bg: #fff4d6; --warn-text: #6b4a00; --bad: #c62828; --bad-bg: #fdecec;
+  --good: #0a7d1d; --good-bg: #e7f6ea; --warn-bg: #fff4d6; --warn-text: #6b4a00; --bad: #c62828; --bad-bg: #fdecec;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #111111; --surface: #191919; --text: #efefef; --text-2: #9c9c9c; --border: #303030;
     --accent: #338ced; --muted-bar: #3a3a3a;
-    --good: #3cc552; --warn-bg: #3a2f10; --warn-text: #f5d37a; --bad: #ff7b7b; --bad-bg: #3a1a1a;
+    --good: #3cc552; --good-bg: #14301a; --warn-bg: #3a2f10; --warn-text: #f5d37a; --bad: #ff7b7b; --bad-bg: #3a1a1a;
   }
 }
 * { box-sizing: border-box; }
@@ -71,3 +71,21 @@ dialog::backdrop { background: rgba(0,0,0,.4); }
 td select { max-width: 170px; }
 .dup td { opacity: .55; text-decoration: line-through; }
 .table-scroll { overflow-x: auto; }
+
+/* Insights */
+.insights { list-style: none; margin: 0; padding: 0; }
+.ins { display: flex; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.ins:last-child { border-bottom: 0; }
+.ins a { color: inherit; text-decoration: none; } .ins a:hover { text-decoration: underline; }
+.ins-ico { flex: 0 0 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700; background: var(--bg); color: var(--text-2); border: 1px solid var(--border); }
+.ins.bad .ins-ico { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
+.ins.warn .ins-ico { background: var(--warn-bg); color: var(--warn-text); border-color: transparent; }
+.ins.good .ins-ico { background: var(--good-bg); color: var(--good); border-color: transparent; }
+.tag.good { background: var(--good-bg); color: var(--good); border-color: transparent; }
+.neg-strong { color: var(--bad); }
+tr.total td { font-weight: 700; border-top: 2px solid var(--border); }
+.cardrow { padding: 8px 0; border-bottom: 1px solid var(--border); } .cardrow:last-of-type { border-bottom: 0; }
+.cardrow table td { padding: 3px 6px; }
+.chart .line { fill: none; stroke: var(--accent); stroke-width: 2; }
+.chart .dot { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
+.chart .zero-line { stroke: var(--bad); stroke-dasharray: 4 3; }

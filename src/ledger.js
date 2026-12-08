@@ -1,5 +1,5 @@
 'use strict';
-const { categorize, loadRules } = require('./categorize');
+const { categorize, loadContext } = require('./categorize');
 
 const MATCH_WINDOW_DAYS = 3;
 
@@ -24,7 +24,7 @@ function findCrossSourceMatch(db, { accountId, date, amount, otherSource }) {
 
 /** Import CSV transactions into an account. Plaid stays canonical when both sources have the same transaction. */
 function importCsvTransactions(db, accountId, txs) {
-  const rules = loadRules(db);
+  const rules = loadContext(db);
   const exists = db.prepare('SELECT 1 FROM transactions WHERE import_hash = ?');
   const ins = db.prepare(`INSERT INTO transactions (account_id, source, import_hash, date, amount, description, category, duplicate_of)
                           VALUES (?, 'csv', ?, ?, ?, ?, ?, ?)`);
@@ -55,7 +55,7 @@ function plaidTxToRow(t) {
 
 /** Apply one /transactions/sync page (added / modified / removed). accountMap: plaid_account_id -> local account id. */
 function applyPlaidChanges(db, accountMap, { added = [], modified = [], removed = [] }) {
-  const rules = loadRules(db);
+  const rules = loadContext(db);
   const getByPid = db.prepare('SELECT * FROM transactions WHERE plaid_transaction_id = ?');
   const ins = db.prepare(`INSERT INTO transactions (account_id, source, plaid_transaction_id, date, amount, description, merchant, plaid_category, pending, category, category_locked)
                           VALUES (@account_id, 'plaid', @plaid_transaction_id, @date, @amount, @description, @merchant, @plaid_category, @pending, @category, @category_locked)`);

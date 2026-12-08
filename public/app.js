@@ -91,7 +91,9 @@ async function loadStatus() {
 
 const VIEWS = {};
 async function route() {
-  const name = (location.hash || '#overview').slice(1);
+  const [name, query] = (location.hash || '#overview').slice(1).split('?');
+  const params = new URLSearchParams(query || '');
+  if (name === 'transactions' && params.get('category')) sessionStorage.txCat = params.get('category');
   $$('#nav a').forEach(a => a.classList.toggle('active', a.getAttribute('href') === `#${name}`));
   const view = $('#view');
   try { await (VIEWS[name] || VIEWS.overview)(view); } catch (e) { view.innerHTML = `<div class="notice bad">${esc(e.message)}</div>`; }
@@ -102,25 +104,36 @@ function categoryOptions(selected, { includeBlank = false } = {}) {
   const groups = { expense: 'Spending', income: 'Income', transfer: 'Transfers (not counted)' };
   let html = includeBlank ? '<option value="">All categories</option>' : '';
   for (const [kind, label] of Object.entries(groups)) {
-    html += `<optgroup label="${label}">` + CATEGORIES.filter(c => c.kind === kind)
+    html += `<optgroup label="${label}">` + CATEGORIES.filter(c => c.kind === kind && (!c.archived || c.name === selected))
       .map(c => `<option ${c.name === selected ? 'selected' : ''}>${esc(c.name)}</option>`).join('') + '</optgroup>';
   }
   return html;
 }
 
 // ---------- Overview ----------
+const LEVEL = { alert: ['bad', '▲'], warn: ['warn', '!'], good: ['good', '✓'], info: ['', 'i'] };
+function insightList(list, limit = 99) {
+  if (!list.length) return '<p class="muted">Nothing needs attention right now.</p>';
+  return `<ul class="insights">${list.slice(0, limit).map(i => `<li class="ins ${LEVEL[i.level][0]}"><span class="ins-ico" aria-label="${i.level}">${LEVEL[i.level][1]}</span>
+    <div><b>${i.link ? `<a href="${esc(i.link)}">${esc(i.title)}</a>` : esc(i.title)}</b><div class="small muted">${esc(i.detail)}</div></div></li>`).join('')}</ul>`;
+}
+
 VIEWS.overview = async view => {
-  const d = await api('GET', '/api/overview');
+  const [d, ins, cash, cal] = await Promise.all([api('GET', '/api/overview'), api('GET', '/api/insights'), api('GET', '/api/cashflow?days=45'),
+    api('GET', `/api/calendar?from=${today()}&to=${addDaysStr(today(), 10)}`)]);
   const trend = d.trend.map(m => ({ label: monthLabel(m.month), value: Math.max(0, m.spending),
     tip: `${monthLabel(m.month)}: spent ${money(m.spending)}${m.month === d.thisMonth ? ' (month to date)' : ''}` }));
   view.innerHTML = `
     <h1>Overview</h1>
     ${d.needsLogin.length ? `<div class="notice bad">Needs re-login: ${d.needsLogin.map(i => esc(i.institution_name)).join(', ')}. Go to <a href="#accounts">Accounts</a> → Reconnect (this reuses the same slot).</div>` : ''}
     ${d.uncategorized ? `<div class="notice">${d.uncategorized} uncategorized transaction(s). <a href="#transactions" onclick="sessionStorage.txCat='Uncategorized'">Review them</a>.</div>` : ''}
+    ${cashTiles(cash)}
+    <div class="grid">
+      <div class="card"><h2>Insights</h2>${insightList(ins, 6)}${ins.length > 6 ? `<a href="#budgets" class="small">All ${ins.length} insights →</a>` : ''}</div>
+      <div class="card"><h2>Next 10 days</h2>${calendarList(cal.filter(c => c.status !== 'paid' && c.status !== 'received'))}<a href="#cashflow" class="small">Cash &amp; bills →</a></div>
+    </div>
     <div class="grid">
       <div class="card stat"><div class="label">Net worth (tracked accounts)</div><div class="value">${money(d.totals.netWorth)}</div></div>
-      <div class="card stat"><div class="label">Cash</div><div class="value">${money(d.totals.cash)}</div></div>
-      <div class="card stat"><div class="label">Credit card balances</div><div class="value">${money(d.totals.creditOwed)}</div></div>
       <div class="card stat"><div class="label">Avg monthly spending (last 11 full months)</div><div class="value">${money(d.avgMonthlySpending)}</div></div>
     </div>
     <div class="card">
@@ -176,6 +189,7 @@ function slotPanel(s) {
 VIEWS.accounts = async view => {
   await loadStatus();
   const [items, accounts] = await Promise.all([api('GET', '/api/plaid/items'), api('GET', '/api/accounts')]);
+  window.ACCOUNTS = accounts;
   const statusTag = st => ({ active: '<span class="tag">active</span>', login_required: '<span class="tag bad">needs re-login</span>',
     removed: '<span class="tag">disconnected</span>', duplicate_discarded: '<span class="tag warn">duplicate (discarded)</span>' }[st] || esc(st));
   view.innerHTML = `
@@ -321,6 +335,14 @@ function editAccountModal(a) {
     <div class="grid">
       <label><span>Owner</span><input id="ea-owner" value="${esc(a?.owner || '')}" placeholder="me / wife / joint" list="owners"><datalist id="owners"><option>me</option><option>wife</option><option>joint</option></datalist></label>
     </div>
+    ${!isNew && a.type === 'credit' ? `<h3>Statement & payment</h3><div class="grid">
+      <label><span>Statement closes on day</span><input id="ea-close" type="number" min="1" max="31" value="${a.statement_close_day ?? ''}" placeholder="e.g. 3"></label>
+      <label><span>Payment due on day</span><input id="ea-due" type="number" min="1" max="31" value="${a.payment_due_day ?? ''}" placeholder="e.g. 28"></label>
+      <label><span>Paid from</span><select id="ea-payfrom"><option value="">—</option>${(window.ACCOUNTS || []).filter(x => x.type === 'depository').map(x => `<option value="${x.id}" ${a.pay_from_account_id === x.id ? 'selected' : ''}>${esc(x.institution_name)} · ${esc(x.name)}</option>`).join('')}</select></label>
+      </div><p class="small muted">Both days are on your card statement. They let the app estimate each statement and show the payment on its due date.</p>` : ''}
+    ${!isNew && a.type === 'depository' ? `<label><span>Counts as spending cash?</span><select id="ea-cash">
+      <option value="auto" ${a.counts_as_cash === null ? 'selected' : ''}>Automatic (checking yes; savings and churn no)</option>
+      <option value="1" ${a.counts_as_cash === 1 ? 'selected' : ''}>Yes</option><option value="0" ${a.counts_as_cash === 0 ? 'selected' : ''}>No</option></select></label>` : ''}
     <label class="row"><input type="checkbox" id="ea-churn" ${isNew || a.is_churn ? 'checked' : ''}> Churn (bonus) account</label>
     ${!isNew ? `<label class="row"><input type="checkbox" id="ea-hidden" ${a.hidden ? 'checked' : ''}> Hide from overview balances</label>` : ''}
     <div class="row" style="justify-content:space-between;margin-top:12px">
@@ -331,6 +353,8 @@ function editAccountModal(a) {
   $('#ea-save', body).onclick = async () => {
     const payload = { owner: $('#ea-owner', body).value, is_churn: $('#ea-churn', body).checked };
     if (!isNew) payload.hidden = $('#ea-hidden', body).checked;
+    if ($('#ea-close', body)) Object.assign(payload, { statement_close_day: $('#ea-close', body).value, payment_due_day: $('#ea-due', body).value, pay_from_account_id: $('#ea-payfrom', body).value || null });
+    if ($('#ea-cash', body)) payload.counts_as_cash = $('#ea-cash', body).value === 'auto' ? 'auto' : $('#ea-cash', body).value === '1';
     if (csv) Object.assign(payload, { institution_name: $('#ea-inst', body).value.trim(), name: $('#ea-name', body).value.trim(),
       mask: $('#ea-mask', body).value.trim(), type: $('#ea-type', body).value, current_balance: $('#ea-bal', body).value === '' ? null : Number($('#ea-bal', body).value) });
     try { isNew ? await api('POST', '/api/accounts', payload) : await api('PUT', `/api/accounts/${a.id}`, payload); closeModal(); route(); } catch (e) { fail(e); }
@@ -480,44 +504,231 @@ function recategorize(t, category, reload) {
 // ---------- Budgets ----------
 VIEWS.budgets = async view => {
   const month = sessionStorage.budgetMonth || thisMonth();
-  const d = await api('GET', `/api/budgets?month=${month}`);
-  const expenseCats = CATEGORIES.filter(c => c.kind === 'expense').map(c => c.name);
-  const missing = expenseCats.filter(c => !d.rows.some(r => r.category === c));
+  const [d, ins] = await Promise.all([api('GET', `/api/budgets?month=${month}`), month === thisMonth() ? api('GET', '/api/insights') : Promise.resolve(null)]);
+  const live = CATEGORIES.filter(c => !c.archived);
+  const missingExp = live.filter(c => c.kind === 'expense' && !d.rows.some(r => r.category === c.name)).map(c => c.name);
+  const missingInc = live.filter(c => c.kind === 'income' && !d.income.rows.some(r => r.category === c.name)).map(c => c.name);
+  const planInputs = r => `<td class="num"><input type="number" step="1" style="width:90px" data-def="${esc(r.category)}" value="${r.defaultBudget ?? ''}" placeholder="—"></td>
+    <td class="num"><input type="number" step="1" style="width:90px" data-ovr="${esc(r.category)}" value="${r.isOverride ? r.budget : ''}" placeholder="same"></td>`;
+  const net = (n, label) => `<span class="${n >= 0 ? 'pos' : 'neg-strong'}">${n >= 0 ? `${label} ${money(n)}` : `Short ${money(-n)}`}</span>`;
   view.innerHTML = `
-    <h1>Budgets</h1>
-    <div class="card row"><input type="month" id="bm" value="${month}">
-      <span>Budgeted <b>${money(d.totalBudget)}</b> · Spent <b>${money(d.totalSpent)}</b>${d.unbudgetedSpent ? ` (incl. ${money(d.unbudgetedSpent)} in unbudgeted categories)` : ''}</span></div>
-    <div class="card table-scroll"><table>
-      <tr><th>Category</th><th class="num">Monthly budget</th><th class="num">Just ${monthLabel(month)}</th><th class="num">Spent</th><th class="num">Left</th><th style="width:30%">Progress</th></tr>
+    <h1>Budget</h1>
+    <div class="card row" style="justify-content:space-between">
+      <div class="row"><button id="bm-prev" aria-label="Previous month">‹</button><input type="month" id="bm" value="${month}"><button id="bm-next" aria-label="Next month">›</button></div>
+      <div class="row">
+        <span>Planned: income ${money(d.income.totalPlanned)} − spending ${money(d.totalBudget)} = <b>${net(d.plannedNet, 'save')}</b></span>
+        <span>Actual: ${money(d.income.totalActual)} − ${money(d.totalSpent)} = <b>${net(d.actualNet, 'saved')}</b></span>
+      </div>
+    </div>
+    ${ins ? `<div class="card"><h2>Insights</h2>${insightList(ins)}</div>` : ''}
+    <div class="card table-scroll"><h2>Income</h2><table>
+      <tr><th>Source</th><th class="num">Planned / month</th><th class="num">Just ${monthLabel(month)}</th><th class="num">Expected (schedule)</th><th class="num">Received</th><th class="num">Diff.</th></tr>
+      ${d.income.rows.map(r => `<tr><td>${esc(r.category)}${r.role === 'paycheck' ? ' <span class="tag">paycheck</span>' : r.role === 'reimbursement' ? ' <span class="tag">reimbursement</span>' : ''}</td>${planInputs(r)}
+        <td class="num">${r.expectedFromSchedule === null ? '<span class="muted">—</span>' : `${money(r.expectedFromSchedule)}<div class="small muted">${r.paydays} payday${r.paydays === 1 ? '' : 's'}</div>`}</td>
+        <td class="num">${money(r.received)}</td><td class="num">${r.diff === null ? '' : `<span class="${r.diff >= 0 ? 'pos' : ''}">${r.diff >= 0 ? '+' : ''}${money(r.diff)}</span>`}</td></tr>`).join('')
+        || '<tr><td colspan="6" class="muted">No income sources yet.</td></tr>'}
+      <tr class="total"><td>Total</td><td class="num">${money(d.income.totalPlanned)}</td><td></td><td></td><td class="num">${money(d.income.totalActual)}</td><td class="num">${money(d.income.totalActual - d.income.totalPlanned)}</td></tr>
+    </table>
+    ${missingInc.length ? `<div class="row" style="margin-top:10px"><select id="ni-cat">${missingInc.map(c => `<option>${esc(c)}</option>`).join('')}</select>
+      <input type="number" id="ni-amt" placeholder="Planned per month" style="width:150px"><button id="ni-add">Add to plan</button></div>` : ''}
+    </div>
+    <div class="card table-scroll"><h2>Expenses</h2><table>
+      <tr><th>Category</th><th class="num">Planned / month</th><th class="num">Just ${monthLabel(month)}</th><th class="num">Actual</th><th class="num">Diff.</th><th style="width:24%">Progress</th></tr>
       ${d.rows.map(r => {
         const pct = r.budget ? Math.min(100, (r.spent / r.budget) * 100) : 0, over = r.budget !== null && r.spent > r.budget;
-        return `<tr><td>${esc(r.category)}</td>
-          <td class="num"><input type="number" step="1" style="width:90px" data-def="${esc(r.category)}" value="${r.defaultBudget ?? ''}" placeholder="—"></td>
-          <td class="num"><input type="number" step="1" style="width:90px" data-ovr="${esc(r.category)}" value="${r.isOverride ? r.budget : ''}" placeholder="same"></td>
+        return `<tr><td><a href="#transactions?category=${encodeURIComponent(r.category)}" onclick="sessionStorage.txMonth='${month}'">${esc(r.category)}</a></td>${planInputs(r)}
           <td class="num">${money(r.spent)}</td>
-          <td class="num">${r.remaining === null ? '<span class="muted">no budget</span>' : over ? `<span class="tag bad">▲ over by ${money(-r.remaining)}</span>` : money(r.remaining)}</td>
+          <td class="num">${r.remaining === null ? '<span class="muted">no budget</span>' : over ? `<span class="tag bad">▲ over ${money(-r.remaining)}</span>` : money(r.remaining)}</td>
           <td>${r.budget !== null ? `<div class="bar-track" title="${Math.round((r.spent / (r.budget || 1)) * 100)}% used"><div class="bar-fill ${over ? 'over' : ''}" style="width:${pct}%"></div></div>` : ''}</td></tr>`;
       }).join('') || '<tr><td colspan="6" class="muted">No budgets or spending this month.</td></tr>'}
+      <tr class="total"><td>Total</td><td class="num">${money(d.totalBudget)}</td><td></td><td class="num">${money(d.totalSpent)}</td><td class="num">${money(d.totalBudget - d.totalSpent)}</td><td></td></tr>
     </table>
-    <div class="row" style="margin-top:12px"><select id="nb-cat">${missing.map(c => `<option>${esc(c)}</option>`).join('')}</select>
-      <input type="number" id="nb-amt" placeholder="Monthly amount" style="width:140px"><button id="nb-add">Add budget</button></div>
-    <p class="muted small">“Monthly budget” applies to every month. “Just ${monthLabel(month)}” overrides it for this month only (e.g. a summer travel month).</p></div>`;
-  $('#bm').onchange = e => { sessionStorage.budgetMonth = e.target.value; route(); };
+    ${missingExp.length ? `<div class="row" style="margin-top:10px"><select id="nb-cat">${missingExp.map(c => `<option>${esc(c)}</option>`).join('')}</select>
+      <input type="number" id="nb-amt" placeholder="Planned per month" style="width:150px"><button id="nb-add">Add to plan</button></div>` : ''}
+    <p class="muted small">“Planned / month” applies to every month. “Just ${monthLabel(month)}” overrides it for this month only (a 3-paycheck month, holiday spending, a yearly bill). Credit card charges count when you make them; the card payment itself is a transfer, so nothing is counted twice. Add, rename or archive categories in <a href="#settings">Settings</a>.</p></div>`;
+  const go = ym => { sessionStorage.budgetMonth = ym; route(); };
+  $('#bm').onchange = e => go(e.target.value);
+  $('#bm-prev').onclick = () => go(monthShift(month, -1));
+  $('#bm-next').onclick = () => go(monthShift(month, 1));
   const save = async (category, m, amount) => { try { await api('PUT', '/api/budgets', { category, month: m, amount: amount === '' ? null : amount }); route(); } catch (e) { fail(e); } };
   $$('[data-def]').forEach(i => i.onchange = () => save(i.dataset.def, null, i.value));
   $$('[data-ovr]').forEach(i => i.onchange = () => save(i.dataset.ovr, month, i.value));
-  $('#nb-add').onclick = () => $('#nb-amt').value && save($('#nb-cat').value, null, $('#nb-amt').value);
+  if ($('#nb-add')) $('#nb-add').onclick = () => $('#nb-amt').value && save($('#nb-cat').value, null, $('#nb-amt').value);
+  if ($('#ni-add')) $('#ni-add').onclick = () => $('#ni-amt').value && save($('#ni-cat').value, null, $('#ni-amt').value);
 };
+function monthShift(ym, n) { let [y, m] = ym.split('-').map(Number); m += n; while (m > 12) { m -= 12; y++; } while (m < 1) { m += 12; y--; } return `${y}-${String(m).padStart(2, '0')}`; }
+function addDaysStr(d, n) { const x = new Date(`${d}T00:00:00Z`); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); }
+const fmtDate = d => { const x = new Date(`${d}T00:00:00Z`); return `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][x.getUTCDay()]} ${MONTHS[x.getUTCMonth()]} ${x.getUTCDate()}`; };
+
+// ---------- Cash & bills ----------
+function cashTiles(c) {
+  return `<div class="grid">
+    <div class="card stat"><div class="label">Spending cash</div><div class="value">${money(c.cash.total)}</div>
+      <div class="small muted">${c.cash.accounts.map(a => esc(a.name)).join(', ') || 'No checking accounts'}</div></div>
+    <div class="card stat"><div class="label">Owed on credit cards</div><div class="value">${money(c.cash.cardsOwed)}</div><div class="small muted">already spent, paid later</div></div>
+    <div class="card stat"><div class="label">Cash after cards</div><div class="value ${c.cash.afterCards < 0 ? 'neg-strong' : ''}">${money(c.cash.afterCards)}</div><div class="small muted">what's really yours today</div></div>
+    <div class="card stat"><div class="label">Safe to spend${c.nextIncome ? ` until ${fmtDate(c.nextIncome.date)}` : ''}</div><div class="value">${money(c.safeToSpendBeforeNextIncome)}</div>
+      <div class="small muted">after bills and card payments due before the next paycheck</div></div>
+  </div>`;
+}
+function calendarList(rows) {
+  if (!rows.length) return '<p class="muted">Nothing scheduled.</p>';
+  const pill = r => ({ paid: '<span class="tag good">paid ✓</span>', received: '<span class="tag good">received ✓</span>', late: '<span class="tag warn">not seen yet</span>',
+    missed: '<span class="tag bad">missed?</span>', upcoming: '' }[r.status] || '');
+  return `<table>${rows.map(r => `<tr><td class="nowrap">${fmtDate(r.date)}</td>
+    <td>${esc(r.name)} ${r.autopay ? '<span class="tag">autopay</span>' : ''}${r.payMethod === 'card' && !r.card ? '<span class="tag">on card</span>' : ''} ${pill(r)}
+      ${r.account ? `<div class="small muted">${esc(r.account)}${r.estimate ? ' · estimated' : ''}</div>` : ''}</td>
+    <td class="num ${r.direction === 'in' ? 'pos' : ''}">${r.direction === 'in' ? '+' : '−'}${money(r.amount)}</td></tr>`).join('')}</table>`;
+}
+function lineChart(series, events) {
+  const W = 760, H = 220, padL = 64, padR = 10, padT = 12, padB = 26;
+  const vals = series.map(s => s.balance);
+  let lo = Math.min(0, ...vals), hi = Math.max(...vals, 1);
+  const step = Math.pow(10, Math.floor(Math.log10(Math.max(1, hi - lo)))) / 2;
+  lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
+  const x = i => padL + (i / Math.max(1, series.length - 1)) * (W - padL - padR);
+  const y = v => padT + (H - padT - padB) * (1 - (v - lo) / (hi - lo || 1));
+  let svg = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Projected spending cash by day">`;
+  for (let k = 0; k <= 4; k++) { const v = lo + ((hi - lo) / 4) * k; svg += `<line class="grid-line" x1="${padL}" x2="${W - padR}" y1="${y(v)}" y2="${y(v)}"/><text x="${padL - 6}" y="${y(v) + 4}" text-anchor="end">${money(v, { whole: true })}</text>`; }
+  if (lo < 0) svg += `<line class="zero-line" x1="${padL}" x2="${W - padR}" y1="${y(0)}" y2="${y(0)}"/>`;
+  // Step line: the balance holds all day and changes when money moves.
+  let d = `M${x(0)},${y(series[0].balance)}`;
+  series.forEach((s, i) => { if (i) d += ` H${x(i)} V${y(s.balance)}`; });
+  svg += `<path class="line" d="${d}"/>`;
+  const bw = (W - padL - padR) / series.length;
+  series.forEach((s, i) => {
+    const ev = events.filter(e => e.date === s.date);
+    if (ev.length) svg += `<circle class="dot" cx="${x(i)}" cy="${y(s.balance)}" r="4"/>`;
+    const tip = `${fmtDate(s.date)}: ${money(s.balance)}${ev.length ? ' · ' + ev.map(e => `${e.label} ${e.amount > 0 ? '+' : '−'}${money(Math.abs(e.amount))}`).join('; ') : ''}`;
+    svg += `<rect data-tip="${esc(tip)}" x="${x(i) - bw / 2}" y="${padT}" width="${bw}" height="${H - padT - padB}" fill="transparent"/>`;
+    if (i % 7 === 0) svg += `<text x="${x(i)}" y="${H - 8}" text-anchor="middle">${MONTHS[+s.date.slice(5, 7) - 1]} ${+s.date.slice(8)}</text>`;
+  });
+  return svg + '</svg>';
+}
+
+const FREQ_LABEL = { weekly: 'Weekly', biweekly: 'Every 2 weeks', semimonthly: 'Twice a month', monthly: 'Monthly', quarterly: 'Quarterly', semiannual: 'Every 6 months', yearly: 'Yearly', irregular: 'Irregular (no fixed dates)' };
+
+VIEWS.cashflow = async view => {
+  const [c, rec, sugg, cal, accounts] = await Promise.all([api('GET', '/api/cashflow?days=60'), api('GET', '/api/recurring'), api('GET', '/api/recurring/suggestions'),
+    api('GET', `/api/calendar?from=${addDaysStr(today(), -10)}&to=${addDaysStr(today(), 45)}`), api('GET', '/api/accounts')]);
+  window.ACCOUNTS = accounts;
+  const bills = rec.filter(r => r.direction === 'out'), incomes = rec.filter(r => r.direction === 'in');
+  const recRow = r => `<tr style="${r.active ? '' : 'opacity:.5'}"><td><b>${esc(r.name)}</b>${r.autopay ? ' <span class="tag">autopay</span>' : ''}${r.category ? `<div class="small muted">${esc(r.category)}</div>` : ''}</td>
+    <td class="small">${FREQ_LABEL[r.frequency]}${r.active_months && r.active_months.split(',').length < 12 ? `<div class="muted">only ${r.active_months.split(',').map(m => MONTHS[m - 1]).join(', ')}</div>` : ''}</td>
+    <td class="num">${money(r.amount)}${r.amount_mode === 'average' ? '<div class="small muted">≈ recent average</div>' : ''}</td>
+    <td class="small">${r.account_name ? `${esc(r.institution_name)} · ${esc(r.account_name)}` : '—'}${r.direction === 'out' ? `<div class="muted">${r.pay_method === 'card' ? 'charged to card' : 'from bank'}</div>` : ''}</td>
+    <td class="nowrap">${r.next ? fmtDate(r.next.date) : '—'}</td>
+    <td class="small">${r.last ? `${esc(r.last.transaction.date)} · ${money(Math.abs(r.last.transaction.amount))}` : '<span class="muted">not matched yet</span>'}</td>
+    <td><button data-redit="${r.id}">Edit</button></td></tr>`;
+  const recTable = (list, empty) => list.length ? `<div class="table-scroll"><table><tr><th>Name</th><th>How often</th><th class="num">Amount</th><th>Account</th><th>Next</th><th>Last seen</th><th></th></tr>${list.map(recRow).join('')}</table></div>` : `<p class="muted">${empty}</p>`;
+  view.innerHTML = `
+    <h1>Cash &amp; bills</h1>
+    ${cashTiles(c)}
+    <div class="card"><div class="row" style="justify-content:space-between"><h2>Spending cash, next 60 days</h2>
+      <span class="small muted">Lowest: <b>${money(c.lowest.balance)}</b> on ${fmtDate(c.lowest.date)}</span></div>
+      ${lineChart(c.series, c.events)}
+      <details><summary class="small">Every scheduled move (${c.events.length})</summary><table><tr><th>Date</th><th>What</th><th class="num">Amount</th><th class="num">Balance after</th></tr>
+        ${c.events.map(e => `<tr><td class="nowrap">${fmtDate(e.date)}</td><td>${esc(e.label)}${e.late ? ' <span class="tag warn">late</span>' : ''}${e.estimate ? ' <span class="small muted">(estimate)</span>' : ''}</td>
+          <td class="num ${e.amount > 0 ? 'pos' : ''}">${e.amount > 0 ? '+' : '−'}${money(Math.abs(e.amount))}</td><td class="num">${money(e.balanceAfter)}</td></tr>`).join('')}</table></details>
+      <p class="small muted">Starts from today's balances in your spending-cash accounts. Adds income on each source's paydays; subtracts bills paid from the bank and each card's payment on its due date. Card purchases don't move this line until the card is paid, but they already count in “Cash after cards”.</p>
+    </div>
+    <div class="grid">
+      <div class="card"><h2>Coming up (next 45 days)</h2>${calendarList(cal.filter(r => r.date >= today() || r.status === 'late' || r.status === 'missed'))}</div>
+      <div class="card"><h2>Credit cards</h2>
+        ${c.cards.length ? c.cards.map(k => `<div class="cardrow"><div class="row" style="justify-content:space-between"><b>${esc(k.institution)} · ${esc(k.name)}${k.mask ? ` ••${esc(k.mask)}` : ''}</b>
+          <button data-cardedit="${k.accountId}">Set days</button></div>
+          ${k.needsSetup ? '<div class="notice small">Add the statement closing day and payment due day (they\'re on your statement) to see when this card hits checking.</div>'
+            : `<table class="small"><tr><td>Balance now</td><td class="num">${money(k.currentBalance)}</td></tr>
+              ${k.statementBalance !== undefined ? `<tr><td>Statement closed ${esc(k.statementCloseDate)} (est.)</td><td class="num">${money(k.statementBalance)}</td></tr>
+              <tr><td>Paid since</td><td class="num">${money(k.paidSinceStatement)}</td></tr>` : ''}
+              <tr><td><b>Due ${fmtDate(k.nextDueDate)}</b></td><td class="num"><b>${money(k.amountDue)}</b></td></tr>
+              ${k.chargesSinceClose !== undefined ? `<tr><td>New charges since close → due ${fmtDate(k.followingDueDate)}</td><td class="num">${money(k.chargesSinceClose)}</td></tr>` : ''}</table>
+              ${k.estimateNote ? `<div class="small muted">${esc(k.estimateNote)}</div>` : ''}`}</div>`).join('') : '<p class="muted">No credit cards linked.</p>'}
+        <p class="small muted">Statement amounts are estimated from your balance and transactions; check the card's app for the exact number.</p>
+      </div>
+    </div>
+    <div class="card"><div class="row" style="justify-content:space-between"><h2>Bills</h2><button class="primary" id="add-bill">+ Add bill</button></div>
+      ${recTable(bills, 'No bills yet. Add them, or use the suggestions below.')}</div>
+    <div class="card"><div class="row" style="justify-content:space-between"><h2>Income sources</h2><button class="primary" id="add-income">+ Add income source</button></div>
+      ${recTable(incomes, 'No income sources yet.')}
+      <p class="small muted">Each source is tracked on its own: its own schedule, expected amount and category. A teacher paycheck can skip July and August; a biweekly paycheck picks up its 3-payday months automatically.</p></div>
+    ${sugg.length ? `<div class="card"><h2>Found in your transactions</h2><p class="small muted">These repeat on a schedule but aren't set up yet.</p><table>
+      ${sugg.map((g, i) => `<tr><td><b>${esc(g.name)}</b><div class="small muted">${g.occurrences}× · last ${esc(g.lastDate)}</div></td><td>${g.direction === 'in' ? 'income' : 'bill'} · ${FREQ_LABEL[g.frequency]}</td>
+        <td class="num">${money(g.amount)}</td><td><button data-sugg="${i}">Add…</button></td></tr>`).join('')}</table></div>` : ''}`;
+
+  $('#add-bill').onclick = () => recurringModal({ direction: 'out' }, accounts);
+  $('#add-income').onclick = () => recurringModal({ direction: 'in' }, accounts);
+  $$('[data-redit]').forEach(b => b.onclick = () => recurringModal(rec.find(r => r.id === +b.dataset.redit), accounts));
+  $$('[data-sugg]').forEach(b => b.onclick = () => recurringModal({ ...sugg[+b.dataset.sugg], name: sugg[+b.dataset.sugg].name.replace(/\b\w/g, ch => ch.toUpperCase()).replace(/\B\w/g, ch => ch.toLowerCase()) }, accounts));
+  $$('[data-cardedit]').forEach(b => b.onclick = () => editAccountModal(accounts.find(a => a.id === +b.dataset.cardedit)));
+};
+
+function recurringModal(r, accounts) {
+  const isNew = !r.id, isIn = r.direction === 'in';
+  const months = new Set(String(r.active_months || '1,2,3,4,5,6,7,8,9,10,11,12').split(',').map(Number));
+  const cats = CATEGORIES.filter(c => !c.archived && c.kind === (isIn ? 'income' : 'expense'));
+  const body = openModal(`
+    <h2>${isNew ? (isIn ? 'Add an income source' : 'Add a bill') : `Edit ${esc(r.name)}`}</h2>
+    <div class="grid">
+      <label><span>Name</span><input id="rf-name" value="${esc(r.name || '')}" placeholder="${isIn ? 'e.g. Teaching paycheck' : 'e.g. Electric bill'}"></label>
+      <label><span>${isIn ? 'Usual amount' : 'Amount'}</span><input id="rf-amount" type="number" step="0.01" value="${r.amount ?? ''}"></label>
+      <label><span>Amount is</span><select id="rf-mode"><option value="fixed" ${r.amount_mode !== 'average' ? 'selected' : ''}>Fixed</option><option value="average" ${r.amount_mode === 'average' ? 'selected' : ''}>Varies: use the average of the last 3</option></select></label>
+      <label><span>How often</span><select id="rf-freq">${Object.entries(FREQ_LABEL).filter(([k]) => isIn || k !== 'irregular').map(([k, l]) => `<option value="${k}" ${(r.frequency || 'monthly') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <label><span>A date it happens (any real ${isIn ? 'payday' : 'due date'}; a month's last day means “last day of every month”)</span><input id="rf-anchor" type="date" value="${esc(r.anchor_date || '')}"></label>
+      <label id="rf-second-wrap"><span>Second day each month</span><input id="rf-second" type="number" min="1" max="31" value="${r.second_day ?? ''}" placeholder="e.g. 15"></label>
+      <label><span>Category</span><select id="rf-cat"><option value="">—</option>${cats.map(c => `<option ${c.name === r.category ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
+      <label><span>${isIn ? 'Deposited into' : 'Paid from'}</span><select id="rf-account"><option value="">—</option>${accounts.filter(a => isIn ? a.type === 'depository' : true)
+        .map(a => `<option value="${a.id}" ${a.id === r.account_id ? 'selected' : ''}>${esc(a.institution_name)} · ${esc(a.name)}${a.type === 'credit' ? ' (card)' : ''}</option>`).join('')}</select></label>
+      <label><span>${isIn ? 'Match deposits whose description contains (optional; otherwise matched by category)' : 'Match payments whose description contains'}</span><input id="rf-pattern" value="${esc(r.match_pattern || '')}" placeholder="e.g. ${isIn ? 'PAYROLL' : 'SCE'}"></label>
+      <label><span>Owner</span><input id="rf-owner" value="${esc(r.owner || '')}" list="owners2"><datalist id="owners2"><option>me</option><option>wife</option><option>joint</option></datalist></label>
+    </div>
+    <div><span class="small muted">Happens in these months</span>
+      <div class="row">${MONTHS.map((m, i) => `<label class="row small"><input type="checkbox" data-am="${i + 1}" ${months.has(i + 1) ? 'checked' : ''}>${m}</label>`).join('')}</div></div>
+    ${!isIn ? `<label class="row"><input type="checkbox" id="rf-autopay" ${r.autopay ? 'checked' : ''}> Autopay</label>` : ''}
+    ${!isNew ? `<label class="row"><input type="checkbox" id="rf-active" ${r.active ? 'checked' : ''}> Active</label>` : ''}
+    <label><span>Notes</span><input id="rf-notes" value="${esc(r.notes || '')}" style="width:100%"></label>
+    <div class="row" style="justify-content:space-between;margin-top:12px">
+      <div>${!isNew ? '<button class="danger" id="rf-del">Delete</button>' : ''}</div>
+      <div class="row"><button id="rf-cancel">Cancel</button><button class="primary" id="rf-save">Save</button></div></div>`);
+  const showSecond = () => { $('#rf-second-wrap', body).hidden = $('#rf-freq', body).value !== 'semimonthly'; };
+  $('#rf-freq', body).onchange = showSecond; showSecond();
+  $('#rf-cancel', body).onclick = closeModal;
+  $('#rf-save', body).onclick = async () => {
+    const accountId = $('#rf-account', body).value;
+    const acct = accounts.find(a => a.id === +accountId);
+    const data = {
+      direction: r.direction, name: $('#rf-name', body).value.trim(), amount: $('#rf-amount', body).value, amount_mode: $('#rf-mode', body).value,
+      frequency: $('#rf-freq', body).value, anchor_date: $('#rf-anchor', body).value, second_day: $('#rf-second', body).value,
+      category: $('#rf-cat', body).value, account_id: accountId, pay_method: acct && acct.type === 'credit' ? 'card' : 'cash',
+      match_pattern: $('#rf-pattern', body).value.trim(), owner: $('#rf-owner', body).value, notes: $('#rf-notes', body).value,
+      active_months: $$('[data-am]', body).filter(c => c.checked).map(c => c.dataset.am).join(',') || '1,2,3,4,5,6,7,8,9,10,11,12',
+    };
+    if ($('#rf-autopay', body)) data.autopay = $('#rf-autopay', body).checked;
+    if ($('#rf-active', body)) data.active = $('#rf-active', body).checked;
+    try { isNew ? await api('POST', '/api/recurring', data) : await api('PUT', `/api/recurring/${r.id}`, data); closeModal(); route(); } catch (e) { fail(e); }
+  };
+  if ($('#rf-del', body)) $('#rf-del', body).onclick = async () => { if (confirm(`Delete ${r.name}?`)) { await api('DELETE', `/api/recurring/${r.id}`).catch(fail); closeModal(); route(); } };
+}
 
 // ---------- Income (10-month pay) ----------
 VIEWS.income = async view => {
-  const d = await api('GET', '/api/income');
+  const [d, src] = await Promise.all([api('GET', '/api/income'), api('GET', '/api/income/sources')]);
   const t = d.trailing12;
   const noPay = [...Array(12).keys()].map(i => i + 1).filter(m => !d.payMonths.includes(m)).map(m => MONTHS[m - 1]);
   view.innerHTML = `
     <h1>Income</h1>
     <p class="muted">Paychecks are expected in ${d.payMonths.map(m => MONTHS[m - 1]).join(', ')}. ${noPay.length ? `${noPay.join(' & ')} have no paycheck by design and are shown in gray, not as missing income.` : ''}
       Years run ${MONTHS[d.yearStartMonth - 1]}–${MONTHS[(d.yearStartMonth + 10) % 12]}. Change this in <a href="#settings">Settings</a>.</p>
+    <div class="card table-scroll"><h2>By source</h2>
+      ${src.sources.length ? `<table><tr><th>Source</th>${src.months.slice(-6).map(m => `<th class="num">${monthLabel(m)}</th>`).join('')}<th class="num">12-mo total</th><th class="num">Avg / mo</th><th>Next month</th></tr>
+        ${src.sources.map(r => `<tr><td><b>${esc(r.name)}</b>${r.schedule ? `<div class="small muted">${FREQ_LABEL[r.schedule.frequency]} · ≈${money(r.schedule.amount, { whole: true })}</div>` : ''}</td>
+          ${src.months.slice(-6).map(m => `<td class="num">${r.byMonth[m] ? money(r.byMonth[m], { whole: true }) : '<span class="muted">—</span>'}</td>`).join('')}
+          <td class="num">${money(r.total, { whole: true })}</td><td class="num">${money(r.monthlyAverage, { whole: true })}</td>
+          <td class="small">${r.schedule ? (r.nextMonth.paydays === 0 ? '<span class="tag warn">no payday</span>' : `${r.nextMonth.paydays} payday${r.nextMonth.paydays === 1 ? '' : 's'} ≈ ${money(r.nextMonth.expectedFromSchedule, { whole: true })}`) : (r.nextMonth.planned ? `planned ${money(r.nextMonth.planned, { whole: true })}` : '')}</td></tr>`).join('')}
+        <tr class="total"><td>Total</td>${src.months.slice(-6).map(m => `<td class="num">${money(src.sources.reduce((t, r) => t + (r.byMonth[m] || 0), 0), { whole: true })}</td>`).join('')}
+          <td class="num">${money(src.sources.reduce((t, r) => t + r.total, 0), { whole: true })}</td><td class="num">${money(src.sources.reduce((t, r) => t + r.monthlyAverage, 0), { whole: true })}</td><td></td></tr></table>`
+        : '<p class="muted">No income yet. Each income category is a source; add schedules on the <a href="#cashflow">Cash &amp; bills</a> page.</p>'}
+    </div>
     <div class="grid">
       <div class="card stat"><div class="label">Paychecks, last 12 months</div><div class="value">${money(t.paycheck, { whole: true })}</div></div>
       <div class="card stat"><div class="label">Averaged over 12 months</div><div class="value">${money(t.smoothedMonthlyPaycheck, { whole: true })}<span class="small muted"> /mo</span></div></div>
@@ -538,7 +749,7 @@ VIEWS.income = async view => {
           <td class="num">${money(m.paycheck)}</td><td class="num">${money(m.bonus)}</td><td class="num">${money(m.otherIncome)}</td><td class="num">${money(m.spending)}</td>
           <td class="num">${money(m.paycheck - m.spending)}</td></tr>`).join('')}</table></details>
     </div>`).join('')}
-    <p class="muted small">Tip: create a rule that maps your district's payroll description to <b>Paycheck</b> so it's counted here. Bank bonuses belong in <b>Bank Bonus</b>, so they don't inflate salary.</p>`;
+    <p class="muted small">“Paychecks” are income sources marked as Paycheck in <a href="#settings">Settings → Categories</a>. Bank bonuses belong in <b>Bank Bonus</b>, so they don't inflate salary.</p>`;
 };
 
 // ---------- Bonus tracker ----------
@@ -622,16 +833,17 @@ VIEWS.rules = async view => {
       <p class="muted small">Rules are checked from top to bottom (higher priority first, then longer patterns). The first match wins. Transactions you categorized by hand (✎) are never changed by rules.
       If no rule matches, Plaid's category is used; CSV rows without a rule stay Uncategorized.</p>
       <div class="row"><input id="nr-pattern" placeholder="Description contains… e.g. SAFEWAY"><select id="nr-type"><option value="contains">contains</option><option value="regex">regex</option></select>
-        <select id="nr-cat">${categoryOptions('Groceries')}</select><input id="nr-pri" type="number" value="0" style="width:70px" title="Priority"><button class="primary" id="nr-add">Add rule</button>
+        <select id="nr-dir"><option value="">money in or out</option><option value="out">money out only</option><option value="in">money in only</option></select>
+        <select id="nr-cat">${categoryOptions('')}</select><input id="nr-pri" type="number" value="0" style="width:70px" title="Priority"><button class="primary" id="nr-add">Add rule</button>
         <button id="nr-reapply">Re-apply all rules</button></div>
     </div>
-    <div class="card"><table><tr><th>Pattern</th><th>Match</th><th>Category</th><th class="num">Priority</th><th></th></tr>
-      ${rules.map(r => `<tr><td><code>${esc(r.pattern)}</code></td><td>${esc(r.match_type)}</td>
+    <div class="card"><table><tr><th>Pattern</th><th>Match</th><th>Applies to</th><th>Category</th><th class="num">Priority</th><th></th></tr>
+      ${rules.map(r => `<tr><td><code>${esc(r.pattern)}</code></td><td>${esc(r.match_type)}</td><td class="small">${r.direction === 'in' ? 'money in' : r.direction === 'out' ? 'money out' : 'both'}</td>
         <td><select data-rcat="${r.id}">${categoryOptions(r.category)}</select></td>
         <td class="num"><input type="number" style="width:70px" data-rpri="${r.id}" value="${r.priority}"></td>
-        <td><button class="danger" data-rdel="${r.id}">Delete</button></td></tr>`).join('') || '<tr><td colspan="5" class="muted">No rules yet. Create them here or when recategorizing a transaction.</td></tr>'}</table></div>`;
+        <td><button class="danger" data-rdel="${r.id}">Delete</button></td></tr>`).join('') || '<tr><td colspan="6" class="muted">No rules yet. Create them here or when recategorizing a transaction.</td></tr>'}</table></div>`;
   $('#nr-add').onclick = async () => {
-    try { const r = await api('POST', '/api/rules', { pattern: $('#nr-pattern').value, match_type: $('#nr-type').value, category: $('#nr-cat').value, priority: $('#nr-pri').value });
+    try { const r = await api('POST', '/api/rules', { pattern: $('#nr-pattern').value, match_type: $('#nr-type').value, category: $('#nr-cat').value, priority: $('#nr-pri').value, direction: $('#nr-dir').value });
       toast(`Rule added; ${r.changed} transaction(s) recategorized`); route(); } catch (e) { fail(e); }
   };
   $('#nr-reapply').onclick = async () => { const r = await api('POST', '/api/rules/reapply').catch(fail); if (r) toast(`${r.changed} transaction(s) changed`); };
@@ -666,8 +878,18 @@ VIEWS.settings = async view => {
       <p class="muted small">Plaid doesn't offer an API to read your Trial usage, so check Dashboard → Usage if you're unsure and adjust this number.</p>
     </div>
     <div class="card"><h2>Categories</h2>
-      <div class="row"><input id="nc-name" placeholder="New category"><select id="nc-kind"><option value="expense">Spending</option><option value="income">Income</option><option value="transfer">Transfer (not counted)</option></select><button id="nc-add">Add</button></div>
-      <p class="small muted">${['expense', 'income', 'transfer'].map(k => `<b>${k}</b>: ${CATEGORIES.filter(c => c.kind === k).map(c => esc(c.name)).join(', ')}`).join('<br>')}</p>
+      <p class="small muted">Spending categories are what you budget. Each income category is one income source, tracked separately. Transfers (card payments, moving money between your accounts) are never counted as spending or income.
+      Archive a category to hide it from pickers without losing its history.</p>
+      <div class="row"><input id="nc-name" placeholder="New category"><select id="nc-kind"><option value="expense">Spending</option><option value="income">Income source</option><option value="transfer">Transfer (not counted)</option></select><button id="nc-add">Add</button></div>
+      <div class="table-scroll"><table><tr><th>Category</th><th>Kind</th><th>Role</th><th class="num">Transactions</th><th></th></tr>
+      ${CATEGORIES.map(c => `<tr style="${c.archived ? 'opacity:.55' : ''}"><td>${esc(c.name)}${c.archived ? ' <span class="tag">archived</span>' : ''}</td>
+        <td><select data-ckind="${esc(c.name)}">${[['expense', 'Spending'], ['income', 'Income source'], ['transfer', 'Transfer']].map(([k, l]) => `<option value="${k}" ${c.kind === k ? 'selected' : ''}>${l}</option>`).join('')}</select></td>
+        <td>${c.kind === 'transfer' ? '<span class="muted">not counted</span>' : `<select data-crole="${esc(c.name)}"><option value="">—</option>${(c.kind === 'income' ? [['paycheck', 'Paycheck'], ['reimbursement', 'Reimbursement']] : c.kind === 'expense' ? [['reimbursable', 'Reimbursable spending']] : [])
+          .map(([k, l]) => `<option value="${k}" ${c.role === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`}</td>
+        <td class="num">${c.tx_count}</td>
+        <td><div class="row" style="flex-wrap:nowrap"><button data-cren="${esc(c.name)}">Rename</button><button data-carch="${esc(c.name)}" data-v="${c.archived ? 0 : 1}">${c.archived ? 'Restore' : 'Archive'}</button></div></td></tr>`).join('')}
+      </table></div>
+      <p class="small muted">Roles: <b>Paycheck</b> sources feed the Income page and the bonus tracker's direct-deposit count. <b>Reimbursable spending</b> and <b>Reimbursement</b> are compared to show what you're still owed.</p>
     </div>
     <div class="card"><h2>Saved CSV mappings</h2>
       ${profiles.length ? `<table>${profiles.map(p => `<tr><td>${esc(p.bank_key)}</td><td class="small muted">${esc(p.updated_at)}</td><td><button data-pdel="${esc(p.bank_key)}">Forget</button></td></tr>`).join('')}</table>` : '<p class="muted">None yet.</p>'}
@@ -681,7 +903,12 @@ VIEWS.settings = async view => {
     try { await api('PUT', '/api/settings', { pay_months: months, pay_frequency: $('#st-freq').value, pay_day: $('#st-payday').value.trim(), income_year_start_month: $('#st-ystart').value }); toast('Saved'); } catch (e) { fail(e); }
   };
   $('#st-save-slots').onclick = async () => { await api('PUT', '/api/settings', { slots_used_elsewhere: $('#st-elsewhere').value }).catch(fail); toast('Saved'); route(); };
-  $('#nc-add').onclick = async () => { try { await api('POST', '/api/categories', { name: $('#nc-name').value, kind: $('#nc-kind').value }); route(); } catch (e) { fail(e); } };
+  $('#nc-add').onclick = async () => { try { await api('POST', '/api/categories', { name: $('#nc-name').value, kind: $('#nc-kind').value }); await loadStatus(); route(); } catch (e) { fail(e); } };
+  const catPut = async (name, body) => { try { await api('PUT', `/api/categories/${encodeURIComponent(name)}`, body); await loadStatus(); route(); } catch (e) { fail(e); } };
+  $$('[data-ckind]').forEach(x => x.onchange = () => catPut(x.dataset.ckind, { kind: x.value }));
+  $$('[data-crole]').forEach(x => x.onchange = () => catPut(x.dataset.crole, { role: x.value }));
+  $$('[data-carch]').forEach(x => x.onclick = () => catPut(x.dataset.carch, { archived: x.dataset.v === '1' }));
+  $$('[data-cren]').forEach(x => x.onclick = () => { const n = prompt(`Rename "${x.dataset.cren}" to:`, x.dataset.cren); if (n && n.trim() && n.trim() !== x.dataset.cren) catPut(x.dataset.cren, { newName: n.trim() }); });
   $$('[data-pdel]').forEach(b => b.onclick = async () => { await api('DELETE', `/api/csv/profiles/${encodeURIComponent(b.dataset.pdel)}`).catch(fail); route(); });
   $('#st-backup').onclick = async () => { const r = await api('POST', '/api/backup').catch(fail); if (r) toast(`Backup written: ${r.file}`); };
 };

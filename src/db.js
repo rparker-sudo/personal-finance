@@ -137,6 +137,31 @@ CREATE TABLE IF NOT EXISTS csv_profiles (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Recurring money: bills going out (direction 'out') and income sources coming in (direction 'in').
+CREATE TABLE IF NOT EXISTS recurring (
+  id INTEGER PRIMARY KEY,
+  direction TEXT NOT NULL DEFAULT 'out',      -- out | in
+  name TEXT NOT NULL,
+  amount REAL,                                -- expected amount, positive
+  amount_mode TEXT NOT NULL DEFAULT 'fixed',  -- fixed | average (of the last 3 matched transactions)
+  frequency TEXT NOT NULL DEFAULT 'monthly',  -- weekly | biweekly | semimonthly | monthly | quarterly | semiannual | yearly
+  anchor_date TEXT NOT NULL,                  -- any one real due date / payday; the schedule is built from it
+  second_day INTEGER,                         -- semimonthly: the other day of the month (e.g. 15 and 31)
+  active_months TEXT NOT NULL DEFAULT '1,2,3,4,5,6,7,8,9,10,11,12',
+  account_id INTEGER REFERENCES accounts(id), -- paid from / deposited into
+  pay_method TEXT NOT NULL DEFAULT 'cash',    -- out only: cash (drafts from a bank account) | card (charged to a credit card)
+  category TEXT,
+  match_pattern TEXT,                         -- description contains… (to mark paid / received)
+  autopay INTEGER NOT NULL DEFAULT 0,
+  owner TEXT,
+  active INTEGER NOT NULL DEFAULT 1,
+  notes TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Plaid category code (detailed like FOOD_AND_DRINK_GROCERIES, or primary like FOOD_AND_DRINK) -> your category.
+CREATE TABLE IF NOT EXISTS category_map (plaid_code TEXT PRIMARY KEY, category TEXT NOT NULL);
+
 CREATE TABLE IF NOT EXISTS bonuses (
   id INTEGER PRIMARY KEY,
   bank TEXT NOT NULL,
@@ -163,8 +188,27 @@ function openDb(file) {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA);
+  migrate(db);
   seed(db);
   return db;
+}
+
+/** Add columns introduced after the first release to existing databases. */
+function migrate(db) {
+  const cols = new Set(db.prepare('PRAGMA table_info(accounts)').all().map(c => c.name));
+  const add = (name, def) => { if (!cols.has(name)) db.exec(`ALTER TABLE accounts ADD COLUMN ${name} ${def}`); };
+  add('statement_close_day', 'INTEGER');   // credit cards: day the statement closes
+  add('payment_due_day', 'INTEGER');       // credit cards: day the payment is due
+  add('pay_from_account_id', 'INTEGER');   // credit cards: checking account that pays it
+  add('counts_as_cash', 'INTEGER');        // NULL = automatic (checking yes, savings/churn no)
+  const addTo = (table, name, def) => {
+    const c = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(x => x.name));
+    if (!c.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`);
+  };
+  addTo('categories', 'archived', 'INTEGER NOT NULL DEFAULT 0'); // hidden from pickers (replaced by your own categories)
+  addTo('categories', 'role', 'TEXT');                           // reimbursable | reimbursement | NULL
+  addTo('rules', 'direction', 'TEXT');                           // in | out | NULL (both)
+  addTo('recurring', 'end_date', 'TEXT');
 }
 
 function seed(db) {
@@ -197,4 +241,10 @@ async function backupDb(db, dataDir, envName, keep = 14) {
   return dest;
 }
 
-module.exports = { openDb, getSettings, setSetting, backupDb, DEFAULT_CATEGORIES };
+/** Income categories that are paychecks: the built-in "Paycheck" plus any income source marked as a paycheck. */
+function paycheckCategories(db) {
+  return db.prepare(`SELECT name FROM categories WHERE kind = 'income' AND (role = 'paycheck' OR name = 'Paycheck')`).all().map(r => r.name);
+}
+const inList = names => `(${names.map(n => `'${String(n).replace(/'/g, "''")}'`).join(',') || "''"})`;
+
+module.exports = { paycheckCategories, inList, openDb, getSettings, setSetting, backupDb, DEFAULT_CATEGORIES };

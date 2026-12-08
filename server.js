@@ -4,6 +4,7 @@ const { loadConfig } = require('./src/config');
 const { openDb, backupDb } = require('./src/db');
 const { PlaidService } = require('./src/plaidService');
 const { createApp } = require('./src/app');
+const { applySetupFileIfPresent } = require('./src/setup');
 
 const config = loadConfig();
 const dbFile = path.join(config.dataDir, `budget-${config.plaidEnv}.db`);
@@ -21,7 +22,10 @@ app.listen(config.port, HOST, () => {
 const doBackup = () => backupDb(db, config.dataDir, config.plaidEnv)
   .then(f => console.log(`Backup written: ${path.basename(f)}`))
   .catch(e => console.error('Backup failed:', e.message));
-doBackup();
+// Back up first, then apply a one-time data/budget-setup.json if you've put one there.
+doBackup().then(() => {
+  try { applySetupFileIfPresent(db, config.dataDir); } catch (e) { console.error('budget-setup.json was not applied:', e.message); }
+});
 setInterval(doBackup, 24 * 60 * 60 * 1000).unref();
 
 const shutdown = () => { try { db.close(); } finally { process.exit(0); } };
