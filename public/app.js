@@ -336,8 +336,9 @@ function editAccountModal(a) {
       <label><span>Owner</span><input id="ea-owner" value="${esc(a?.owner || '')}" placeholder="me / wife / joint" list="owners"><datalist id="owners"><option>me</option><option>wife</option><option>joint</option></datalist></label>
     </div>
     ${!isNew && a.type === 'credit' ? `<h3>Statement & payment</h3><div class="grid">
-      <label><span>Statement closes on day</span><input id="ea-close" type="number" min="1" max="31" value="${a.statement_close_day ?? ''}" placeholder="e.g. 3"></label>
-      <label><span>Payment due on day</span><input id="ea-due" type="number" min="1" max="31" value="${a.payment_due_day ?? ''}" placeholder="e.g. 28"></label>
+      <label><span>Statement closes on day (of the month)</span><input id="ea-close" type="number" min="1" max="31" value="${a.statement_close_day ?? ''}" placeholder="e.g. 20"></label>
+      <p class="muted" style="grid-column:1/-1;margin:0">Example: a period of Oct 20–Nov 20 paid on Dec 14 → closes on <b>20</b>, due on <b>14</b>. The app works out which month each payment lands in.</p>
+      <label><span>Payment due / autopay on day (of the month)</span><input id="ea-due" type="number" min="1" max="31" value="${a.payment_due_day ?? ''}" placeholder="e.g. 14"></label>
       <label><span>Paid from</span><select id="ea-payfrom"><option value="">—</option>${(window.ACCOUNTS || []).filter(x => x.type === 'depository').map(x => `<option value="${x.id}" ${a.pay_from_account_id === x.id ? 'selected' : ''}>${esc(x.institution_name)} · ${esc(x.name)}</option>`).join('')}</select></label>
       </div><p class="small muted">Both days are on your card statement. They let the app estimate each statement and show the payment on its due date.</p>` : ''}
     ${!isNew && a.type === 'depository' ? `<label><span>Counts as spending cash?</span><select id="ea-cash">

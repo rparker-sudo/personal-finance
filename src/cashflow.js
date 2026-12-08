@@ -233,8 +233,11 @@ function projection(db, { days = 60, today = todayStr() } = {}) {
   const cards = cardAccounts(db).map(c => cardStatus(db, c, today));
   for (const c of cards) {
     if (c.needsSetup) continue;
-    if (c.amountDue > 0 && c.nextDueDate >= today && c.nextDueDate <= end) {
-      events.push({ date: c.nextDueDate, amount: -c.amountDue, label: `${c.institution} ${c.name} payment`, kind: 'card', estimate: true, accountId: c.accountId });
+    if (c.amountDue > 0 && c.nextDueDate <= end) {
+      // A due date that passed with no payment seen yet (autopay still posting) is assumed to hit today.
+      const late = c.nextDueDate < today;
+      events.push({ date: late ? today : c.nextDueDate, amount: -c.amountDue, label: `${c.institution} ${c.name} payment${late ? ' (due ' + c.nextDueDate + ', not seen yet)' : ''}`,
+        kind: 'card', estimate: true, accountId: c.accountId });
     }
     if (c.followingDueDate && c.followingDueDate <= end && c.chargesSinceClose > 0) {
       // Bills scheduled on this card before its next close also land on that statement.

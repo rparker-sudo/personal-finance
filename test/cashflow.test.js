@@ -144,3 +144,26 @@ test('suggests recurring bills and income from history', () => {
   db.prepare(`INSERT INTO recurring (direction, name, amount, frequency, anchor_date, category) VALUES ('in', 'Church pay', 2050, 'monthly', '2026-11-05', 'Church pay')`).run();
   assert.deepEqual(cf.suggestRecurring(db, '2026-12-08').map(x => x.match_pattern), [s[0].match_pattern], 'card payments and already-tracked income are not suggested');
 });
+
+test('Amex: period Oct 20–Nov 20, autopay on the 14th', () => {
+  const db = openDb(':memory:');
+  acct(db, { name: 'Checking', type: 'depository', bal: 5000 });
+  const amex = acct(db, { name: 'Amex', type: 'credit', bal: 1300 });
+  db.prepare('UPDATE accounts SET statement_close_day = 20, payment_due_day = 14 WHERE id = ?').run(amex);
+  tx(db, amex, '2026-11-10', -1000, 'TARGET', 'Shopping');
+  tx(db, amex, '2026-11-25', -300, 'COSTCO', 'Groceries');
+  const card = () => db.prepare('SELECT * FROM accounts WHERE id = ?').get(amex);
+  let s = cf.cardStatus(db, card(), '2026-12-08');
+  assert.deepEqual([s.statementCloseDate, s.nextDueDate, s.amountDue, s.chargesSinceClose, s.followingDueDate],
+    ['2026-11-20', '2026-12-14', 1000, 300, '2027-01-14']);
+  // Dec 16: autopay hasn't posted yet, so the payment is still expected (today), not dropped.
+  const p = cf.projection(db, { days: 30, today: '2026-12-16' });
+  assert.ok(p.events.some(e => e.kind === 'card' && e.date === '2026-12-16' && e.amount === -1000));
+  // Once the payment posts, nothing is due until the Dec 20 statement.
+  tx(db, amex, '2026-12-15', 1000, 'AMEX AUTOPAY', 'Credit Card Payment');
+  db.prepare('UPDATE accounts SET current_balance = 300 WHERE id = ?').run(amex);
+  s = cf.cardStatus(db, card(), '2026-12-16');
+  assert.equal(s.amountDue, 0);
+  s = cf.cardStatus(db, card(), '2026-12-21');
+  assert.deepEqual([s.statementCloseDate, s.nextDueDate, s.amountDue], ['2026-12-20', '2027-01-14', 300]);
+});
