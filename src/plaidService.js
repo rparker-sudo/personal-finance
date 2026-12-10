@@ -1,11 +1,12 @@
 'use strict';
 const { Configuration, PlaidApi, PlaidEnvironments } = require('plaid/legacy');
-const { applyPlaidChanges } = require('./ledger');
+const { applyPlaidChanges, unknownAccountIds, UnknownAccountError } = require('./ledger');
 const { slotStatus, findDuplicateItem } = require('./slots');
 
 /*
  * Cost guardrails (Trial plan): this app only ever calls
- *   /link/token/create, /item/public_token/exchange, /transactions/sync, /accounts/get, /item/remove (+ /sandbox/public_token/create in sandbox)
+ *   /link/token/create, /item/public_token/exchange, /transactions/sync, /accounts/get, /item/get, /item/remove (+ /sandbox/public_token/create in sandbox)
+ * (/item/get is only used by scripts/diagnose-account.js; it's an Item-management call, not a billed product.)
  * and requests the single product "transactions". Balances come from /accounts/get (the balance Plaid
  * refreshes along with transactions), NOT /accounts/balance/get, and it never calls /transactions/refresh —
  * both of those are separately billed. No webhooks, no Auth, no Identity, no Investments, no Liabilities.
@@ -143,15 +144,18 @@ class PlaidService {
     return e;
   }
 
-  async syncItem(itemId) {
-    const client = this.requireClient();
+  activeItem(itemId) {
     const item = this.db.prepare('SELECT * FROM items WHERE id = ?').get(itemId);
     if (!item || !item.access_token || item.status === 'removed') throw Object.assign(new Error('Item is not active'), { status: 400 });
-    const totals = { added: 0, modified: 0, removed: 0, matchedCsv: 0 };
+    return item;
+  }
+
+  /** Page through /transactions/sync from `startCursor` (undefined = from the beginning). Writes nothing. */
+  async fetchSyncPages(item, startCursor) {
+    const client = this.requireClient();
     let attempts = 0;
     for (;;) {
-      // Pages are applied only after the whole run succeeds, so a mid-pagination restart never double-applies.
-      let cursor = item.cursor || undefined;
+      let cursor = startCursor || undefined;
       const pages = [];
       try {
         let hasMore = true;
@@ -161,22 +165,94 @@ class PlaidService {
           cursor = data.next_cursor;
           hasMore = data.has_more;
         }
+        return { pages, cursor };
       } catch (err) {
         const e = plaidError(err);
         if (e.plaidCode === 'TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION' && ++attempts < 3) continue;
-        throw this.handleItemError(item, err);
+        throw err;
       }
-      for (const p of pages) if (p.accounts && p.accounts.length) this.upsertAccounts(item, p.accounts);
-      const accountMap = Object.fromEntries(
-        this.db.prepare('SELECT id, plaid_account_id FROM accounts WHERE item_id = ?').all(item.id).map(a => [a.plaid_account_id, a.id]));
-      for (const p of pages) {
-        const c = applyPlaidChanges(this.db, accountMap, p);
-        for (const k of Object.keys(totals)) totals[k] += c[k];
-      }
-      this.db.prepare(`UPDATE items SET cursor = ?, last_synced_at = datetime('now'), error = NULL,
-                       status = CASE WHEN status = 'login_required' THEN 'active' ELSE status END WHERE id = ?`).run(cursor, item.id);
-      break;
     }
+  }
+
+  /**
+   * Make sure every account the pages mention has a local row, then return plaid_account_id -> local id.
+   * Accounts come from the sync pages first; any still missing are fetched with /accounts/get (free, same
+   * call refreshAccounts uses). If Plaid still doesn't list one, throws UnknownAccountError.
+   */
+  async ensureAccounts(item, pages) {
+    for (const p of pages) if (p.accounts && p.accounts.length) this.upsertAccounts(item, p.accounts);
+    const loadMap = () => Object.fromEntries(
+      this.db.prepare('SELECT id, plaid_account_id FROM accounts WHERE item_id = ?').all(item.id).map(a => [a.plaid_account_id, a.id]));
+    let map = loadMap();
+    if (unknownAccountIds(map, pages).length) {
+      const { data } = await this.requireClient().accountsGet({ access_token: item.access_token });
+      this.upsertAccounts(item, data.accounts);
+      map = loadMap();
+      const missing = unknownAccountIds(map, pages);
+      if (missing.length) throw new UnknownAccountError(missing);
+    }
+    return map;
+  }
+
+  /**
+   * Fetch all pending changes and apply them. Everything (all pages + the new cursor) is written in one
+   * database transaction: if anything fails, nothing is saved and the cursor stays put, so the next sync
+   * gets the same changes again. A transaction is never skipped.
+   */
+  async syncItem(itemId) {
+    const item = this.activeItem(itemId);
+    const totals = { added: 0, modified: 0, removed: 0, matchedCsv: 0 };
+    try {
+      const { pages, cursor } = await this.fetchSyncPages(item, item.cursor);
+      const accountMap = await this.ensureAccounts(item, pages);
+      this.db.transaction(() => {
+        for (const p of pages) {
+          const c = applyPlaidChanges(this.db, accountMap, p);
+          for (const k of Object.keys(totals)) totals[k] += c[k];
+        }
+        this.db.prepare(`UPDATE items SET cursor = ?, last_synced_at = datetime('now'), error = NULL,
+                         status = CASE WHEN status = 'login_required' THEN 'active' ELSE status END WHERE id = ?`).run(cursor, item.id);
+      })();
+    } catch (err) { throw this.handleItemError(item, err); }
+    await this.refreshAccounts(item.id);
+    return totals;
+  }
+
+  /**
+   * Recovery: sync this Item again from the beginning (no cursor) to pick up any transaction that an older
+   * version of the app skipped. Uses only /transactions/sync and /accounts/get (no extra cost). Existing rows are
+   * updated in place; hand-set categories and notes are kept. Pending rows that Plaid no longer has are deleted
+   * (they're stale). Posted rows Plaid no longer returns are kept and only counted, since they may simply be older
+   * than the history Plaid still serves.
+   */
+  async resyncItem(itemId) {
+    const item = this.activeItem(itemId);
+    const totals = { added: 0, modified: 0, removed: 0, matchedCsv: 0, stalePendingDeleted: 0, postedNotAtPlaid: 0 };
+    try {
+      const { pages, cursor } = await this.fetchSyncPages(item, undefined);
+      const accountMap = await this.ensureAccounts(item, pages);
+      const seen = new Set();
+      for (const p of pages) for (const t of [...(p.added || []), ...(p.modified || [])]) seen.add(t.transaction_id);
+      for (const p of pages) for (const r of p.removed || []) seen.delete(typeof r === 'string' ? r : r.transaction_id);
+      this.db.transaction(() => {
+        for (const p of pages) {
+          const c = applyPlaidChanges(this.db, accountMap, p);
+          for (const k of Object.keys(c)) totals[k] += c[k];
+        }
+        const local = this.db.prepare(`SELECT t.id, t.plaid_transaction_id, t.pending FROM transactions t JOIN accounts a ON a.id = t.account_id
+                                       WHERE a.item_id = ? AND t.source = 'plaid'`).all(item.id);
+        for (const t of local) {
+          if (seen.has(t.plaid_transaction_id)) continue;
+          if (t.pending) {
+            this.db.prepare('UPDATE transactions SET duplicate_of = NULL WHERE duplicate_of = ?').run(t.id);
+            this.db.prepare('DELETE FROM transactions WHERE id = ?').run(t.id);
+            totals.stalePendingDeleted++;
+          } else totals.postedNotAtPlaid++;
+        }
+        this.db.prepare(`UPDATE items SET cursor = ?, last_synced_at = datetime('now'), error = NULL,
+                         status = CASE WHEN status = 'login_required' THEN 'active' ELSE status END WHERE id = ?`).run(cursor, item.id);
+      })();
+    } catch (err) { throw this.handleItemError(item, err); }
     await this.refreshAccounts(item.id);
     return totals;
   }

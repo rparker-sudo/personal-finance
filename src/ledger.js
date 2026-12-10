@@ -53,8 +53,36 @@ function plaidTxToRow(t) {
   };
 }
 
-/** Apply one /transactions/sync page (added / modified / removed). accountMap: plaid_account_id -> local account id. */
+/** Raised when Plaid sends a transaction for an account this app has no row for. Nothing is written. */
+class UnknownAccountError extends Error {
+  constructor(plaidAccountIds) {
+    super(`Plaid sent transactions for account(s) this app doesn't know about (${plaidAccountIds.join(', ')}). `
+      + 'Nothing was saved and the sync position was not moved, so nothing is lost. Sync again; if it keeps failing, run the diagnose script.');
+    this.code = 'UNKNOWN_ACCOUNT';
+    this.plaidAccountIds = plaidAccountIds;
+    this.status = 409;
+  }
+}
+
+/** Plaid account ids referenced by added/modified transactions that aren't in accountMap. */
+function unknownAccountIds(accountMap, pages) {
+  const missing = new Set();
+  for (const p of pages) for (const t of [...(p.added || []), ...(p.modified || [])]) {
+    if (!accountMap[t.account_id]) missing.add(t.account_id);
+  }
+  return [...missing];
+}
+
+/**
+ * Apply one /transactions/sync page (added / modified / removed). accountMap: plaid_account_id -> local account id.
+ * Never drops a transaction: if any added/modified transaction belongs to an account not in accountMap, it throws
+ * UnknownAccountError before writing anything, so the caller can leave the sync cursor where it was.
+ */
 function applyPlaidChanges(db, accountMap, { added = [], modified = [], removed = [] }) {
+  const missing = unknownAccountIds(accountMap, [{ added, modified }]);
+  if (missing.length) throw new UnknownAccountError(missing);
+  added = [...added];
+  modified = [...modified];
   const rules = loadContext(db);
   const getByPid = db.prepare('SELECT * FROM transactions WHERE plaid_transaction_id = ?');
   const ins = db.prepare(`INSERT INTO transactions (account_id, source, plaid_transaction_id, date, amount, description, merchant, plaid_category, pending, category, category_locked)
@@ -67,7 +95,6 @@ function applyPlaidChanges(db, accountMap, { added = [], modified = [], removed 
   db.transaction(() => {
     for (const t of added) {
       const account_id = accountMap[t.account_id];
-      if (!account_id) continue;
       const row = { ...plaidTxToRow(t), account_id };
       const existing = getByPid.get(row.plaid_transaction_id);
       if (existing) { modified.push(t); continue; }
@@ -87,7 +114,13 @@ function applyPlaidChanges(db, accountMap, { added = [], modified = [], removed 
     }
     for (const t of modified) {
       const existing = getByPid.get(t.transaction_id);
-      if (!existing) continue;
+      if (!existing) {
+        // A change to a transaction we never stored (e.g. one lost before this fix): store it instead of ignoring it.
+        const row = { ...plaidTxToRow(t), account_id: accountMap[t.account_id] };
+        ins.run({ ...row, category: categorize(rules, row), category_locked: 0 });
+        counts.added++;
+        continue;
+      }
       const row = plaidTxToRow(t);
       const category = existing.category_locked ? existing.category : categorize(rules, row);
       upd.run({ ...row, category, id: existing.id });
@@ -106,4 +139,4 @@ function applyPlaidChanges(db, accountMap, { added = [], modified = [], removed 
   return counts;
 }
 
-module.exports = { importCsvTransactions, applyPlaidChanges, findCrossSourceMatch, plaidTxToRow };
+module.exports = { importCsvTransactions, applyPlaidChanges, findCrossSourceMatch, plaidTxToRow, unknownAccountIds, UnknownAccountError };

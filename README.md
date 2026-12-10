@@ -64,7 +64,7 @@ Some large banks (Chase, for example) connect through OAuth, and Plaid may requi
 
 The app only requests the **Transactions** product and only calls:
 
-`/link/token/create`, `/item/public_token/exchange`, `/transactions/sync`, `/accounts/get`, `/item/remove`, and, in Sandbox only, `/sandbox/public_token/create`.
+`/link/token/create`, `/item/public_token/exchange`, `/transactions/sync`, `/accounts/get`, `/item/remove`, and, in Sandbox only, `/sandbox/public_token/create`. The diagnose script (below) also calls `/item/get`, an Item-management call that isn't a billed product.
 
 It never calls `/accounts/balance/get` (real-time Balance) or `/transactions/refresh`, which are billed separately. It also uses no webhooks, Auth, Identity, Investments or Liabilities. Balances come from `/accounts/get`, which Plaid updates when it refreshes transactions (typically a few times a day), so they may lag the bank's website by a few hours. Don't add products in the Dashboard or in `src/plaidService.js` unless you've confirmed they're free on your plan.
 
@@ -151,3 +151,26 @@ src/app.js             HTTP API
 public/                the UI (plain HTML/CSS/JS, no build step)
 test/                  tests with a mocked Plaid client
 ```
+
+## Troubleshooting: a transaction is missing
+
+```bash
+npm run diagnose -- "Primary share"
+```
+
+Use any part of the account name, its last 4 digits, or its local id. The script opens the database **read-only** and asks Plaid (no paid calls) for:
+
+- the account's database row and its newest transactions;
+- `/item/get`: when Plaid last pulled transactions from the bank (`last_successful_update`) and whether its last attempt failed;
+- `/accounts/get`: the accounts Plaid has for that login, and whether each one has a row in the app;
+- `/transactions/sync` from your saved position (what the next Sync would bring) and from the beginning (everything Plaid has), compared with your database.
+
+It ends with findings. "Every transaction Plaid has … is in your database" means Plaid hasn't received the transaction from the bank yet; wait for Plaid's next refresh and Sync again. "APP PROBLEM: Plaid has N transaction(s) … NOT in your database" means the app missed them; recover with:
+
+```bash
+npm run diagnose -- "Primary share" --resync
+```
+
+That backs up the database first, then re-syncs that bank from the beginning. Existing transactions keep their categories and notes. The full report is saved as `data/diagnose-<time>.json`.
+
+Sync never skips a transaction: if Plaid sends one for an account the app doesn't have yet, the app adds the account (from `/accounts/get`). If Plaid can't identify the account, the sync fails with a message, saves nothing, and keeps its position, so the next Sync tries again with nothing lost.
