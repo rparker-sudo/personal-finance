@@ -9,6 +9,7 @@ const { reapplyRules, loadContext, categorize } = require('./categorize');
 const reports = require('./reports');
 const cashflow = require('./cashflow');
 const { insights } = require('./insights');
+const { yearProjection } = require('./projection');
 
 const bankKey = s => String(s || '').trim().toLowerCase();
 const isDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
@@ -297,6 +298,7 @@ function createApp({ db, config, plaid }) {
     const to = isDate(req.query.to) ? req.query.to : cashflow.addDays(today, 45);
     return cashflow.calendar(db, { from, to, today });
   }));
+  app.get('/api/projection', h(() => yearProjection(db)));
   app.get('/api/income/sources', h(() => cashflow.incomeBySource(db)));
   app.get('/api/insights', h(() => insights(db)));
 

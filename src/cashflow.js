@@ -382,5 +382,5 @@ function suggestRecurring(db, today = todayStr()) {
 
 module.exports = {
   occurrences, scheduleWithStatus, cardStatus, projection, calendar, incomeBySource, suggestRecurring,
-  cashAccounts, cardAccounts, FREQUENCIES, addDays,
+  cashAccounts, cardAccounts, FREQUENCIES, addDays, expectedAmountFor: expectedAmount,
 };

@@ -89,3 +89,14 @@ tr.total td { font-weight: 700; border-top: 2px solid var(--border); }
 .chart .line { fill: none; stroke: var(--accent); stroke-width: 2; }
 .chart .dot { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
 .chart .zero-line { stroke: var(--bad); stroke-dasharray: 4 3; }
+
+/* 12-month projection */
+.pj-table th, .pj-table td { padding: 4px 4px; }
+.pj-table td:first-child { position: sticky; left: 0; background: var(--surface); z-index: 1; }
+.pj-in { width: 78px; text-align: right; padding: 3px 5px; font-variant-numeric: tabular-nums; }
+.pj-in.b-schedule, .pj-key.b-schedule { background: var(--bg); color: var(--text-2); }
+.pj-in.b-override, .pj-key.b-override { border-color: var(--accent); }
+.pj-in.b-none { opacity: .6; }
+.pj-in.b-edited, .pj-key.b-edited { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-text); }
+.pj-key { display: inline-block; padding: 0 6px; border: 1px solid var(--border); border-radius: 4px; margin-right: 4px; }
+tr.pj-sec td { font-size: 12px; font-weight: 700; color: var(--text-2); padding-top: 12px; }

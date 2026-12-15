@@ -546,7 +546,7 @@ VIEWS.budgets = async view => {
     </table>
     ${missingExp.length ? `<div class="row" style="margin-top:10px"><select id="nb-cat">${missingExp.map(c => `<option>${esc(c)}</option>`).join('')}</select>
       <input type="number" id="nb-amt" placeholder="Planned per month" style="width:150px"><button id="nb-add">Add to plan</button></div>` : ''}
-    <p class="muted small">“Planned / month” applies to every month. “Just ${monthLabel(month)}” overrides it for this month only (a 3-paycheck month, holiday spending, a yearly bill). Credit card charges count when you make them; the card payment itself is a transfer, so nothing is counted twice. Add, rename or archive categories in <a href="#settings">Settings</a>.</p></div>`;
+    <p class="muted small">See where this plan takes your cash over the next year on <a href="#projection">12-month projection</a>. “Planned / month” applies to every month. “Just ${monthLabel(month)}” overrides it for this month only (a 3-paycheck month, holiday spending, a yearly bill). Credit card charges count when you make them; the card payment itself is a transfer, so nothing is counted twice. Add, rename or archive categories in <a href="#settings">Settings</a>.</p></div>`;
   const go = ym => { sessionStorage.budgetMonth = ym; route(); };
   $('#bm').onchange = e => go(e.target.value);
   $('#bm-prev').onclick = () => go(monthShift(month, -1));
@@ -710,6 +710,201 @@ function recurringModal(r, accounts) {
   };
   if ($('#rf-del', body)) $('#rf-del', body).onclick = async () => { if (confirm(`Delete ${r.name}?`)) { await api('DELETE', `/api/recurring/${r.id}`).catch(fail); closeModal(); route(); } };
 }
+
+// ---------- 12-month projection ----------
+// Same arithmetic as src/projection.js (resolve + summarize), so what-if edits recompute instantly.
+const pjResolve = (cell, def) => cell.override !== null && cell.override !== undefined ? { amount: cell.override, basis: 'override' }
+  : cell.schedule !== null && cell.schedule !== undefined ? { amount: cell.schedule, basis: 'schedule' }
+  : def !== null && def !== undefined ? { amount: def, basis: 'default' } : { amount: 0, basis: 'none' };
+const r2c = n => Math.round((n || 0) * 100) / 100;
+
+function pjApply(base, pending) {
+  // Copy of the server rows with unsaved edits applied. pending: Map "category|YYYY-MM" or "category|" → number | null.
+  const rows = base.rows.map(r => ({ ...r, cells: r.cells.map(c => ({ ...c })) }));
+  for (const [key, val] of pending) {
+    const [cat, month] = key.split('|');
+    let row = rows.find(r => r.category === cat);
+    if (!row) {
+      const c = CATEGORIES.find(x => x.name === cat);
+      row = { category: cat, kind: c.kind, role: c.role, defaultAmount: null, schedule: null, actualThisMonth: 0, added: true,
+        cells: base.months.map(m => ({ month: m, override: null, schedule: null })) };
+      rows.push(row);
+    }
+    if (month) row.cells.find(c => c.month === month).override = val;
+    else row.defaultAmount = val;
+  }
+  return rows;
+}
+function pjSummarize(months, rows, start, unbudgeted = 0, unbSpent = 0) {
+  let bal = start;
+  return months.map((m, i) => {
+    let income = 0, spending = 0;
+    for (const r of rows) {
+      let amt = pjResolve(r.cells[i], r.defaultAmount).amount;
+      if (i === 0) amt = Math.max(0, amt - r.actualThisMonth);
+      if (r.kind === 'income') income += amt; else spending += amt;
+    }
+    if (unbudgeted) spending += i === 0 ? Math.max(0, unbudgeted - unbSpent) : unbudgeted;
+    bal = r2c(bal + income - spending);
+    return { month: m, income: r2c(income), spending: r2c(spending), net: r2c(income - spending), endBalance: bal };
+  });
+}
+
+/** Month-end cash: one series of bars from a zero baseline (negative months hang below it). */
+function projectionChart(totals) {
+  const W = 760, H = 240, padL = 64, padR = 8, padT = 12, padB = 26;
+  const vals = totals.map(t => t.endBalance);
+  let lo = Math.min(0, ...vals), hi = Math.max(0, ...vals, 1);
+  const step = Math.pow(10, Math.floor(Math.log10(Math.max(1, hi - lo)))) / 2;
+  lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
+  const y = v => padT + (H - padT - padB) * (1 - (v - lo) / (hi - lo || 1));
+  const bw = (W - padL - padR) / totals.length;
+  let svg = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Projected cash at the end of each month">`;
+  for (let k = 0; k <= 4; k++) { const v = lo + ((hi - lo) / 4) * k; svg += `<line class="grid-line" x1="${padL}" x2="${W - padR}" y1="${y(v)}" y2="${y(v)}"/><text x="${padL - 6}" y="${y(v) + 4}" text-anchor="end">${money(v, { whole: true })}</text>`; }
+  totals.forEach((t, i) => {
+    const x = padL + i * bw + 2, w = Math.max(2, bw - 4), r = Math.min(4, w / 2);
+    const y0 = y(0), yv = y(t.endBalance), h = Math.abs(yv - y0), rr = Math.min(r, h);
+    // 4px rounded data end, square at the baseline.
+    const path = h < 0.5 ? '' : t.endBalance >= 0
+      ? `M${x},${y0} V${yv + rr} Q${x},${yv} ${x + rr},${yv} H${x + w - rr} Q${x + w},${yv} ${x + w},${yv + rr} V${y0} Z`
+      : `M${x},${y0} V${yv - rr} Q${x},${yv} ${x + rr},${yv} H${x + w - rr} Q${x + w},${yv} ${x + w},${yv - rr} V${y0} Z`;
+    const tip = `${monthLabel(t.month)}${i === 0 ? ' (rest of month)' : ''}: in ${money(t.income, { whole: true })} − out ${money(t.spending, { whole: true })} = ${t.net >= 0 ? '+' : '−'}${money(Math.abs(t.net), { whole: true })} · month-end cash ${money(t.endBalance, { whole: true })}`;
+    svg += `<g data-tip="${esc(tip)}"><rect x="${x - 2}" y="${padT}" width="${w + 4}" height="${H - padT - padB}" fill="transparent"/>${path ? `<path class="bar" d="${path}"/>` : ''}</g>`;
+    svg += `<text x="${x + w / 2}" y="${H - 8}" text-anchor="middle">${MONTHS[+t.month.slice(5) - 1]}</text>`;
+  });
+  if (lo < 0) svg += `<line class="zero-line" x1="${padL}" x2="${W - padR}" y1="${y(0)}" y2="${y(0)}"/>`;
+  return svg + '</svg>';
+}
+
+VIEWS.projection = async view => {
+  const base = await api('GET', '/api/projection');
+  const pending = new Map();
+  const useUnb = () => localStorage.pjUnbudgeted !== '0';
+  const months = base.months;
+  const amtInput = (attrs, value, cls, title) => `<input type="number" step="1" class="pj-in ${cls}" ${attrs} value="${value === null || value === undefined ? '' : Math.round(value * 100) / 100}" title="${esc(title)}">`;
+
+  const rowHtml = r => {
+    const cells = r.cells.map((c, i) => {
+      const { amount, basis } = pjResolve(c, r.defaultAmount);
+      const title = basis === 'override' ? `Just ${monthLabel(c.month)} (clear to go back to the plan)` : basis === 'schedule' ? `From the ${r.schedule.name} schedule; type to override` : basis === 'default' ? 'Planned / month; type to change just this month' : 'Nothing planned';
+      const left = i === 0 ? ` · ${r.kind === 'income' ? 'received' : 'spent'} so far ${money(r.actualThisMonth)}, still to come ${money(Math.max(0, amount - r.actualThisMonth))}` : '';
+      return `<td class="num">${amtInput(`data-pjc="${esc(r.category)}" data-m="${c.month}"`, basis === 'none' ? null : amount, `b-${basis}`, title + left)}</td>`;
+    }).join('');
+    const def = r.schedule
+      ? `<span class="small muted" title="Comes from the income source's schedule on Cash &amp; bills">schedule</span>`
+      : amtInput(`data-pjd="${esc(r.category)}"`, r.defaultAmount, 'b-default', 'Planned / month (every month without an override)');
+    return `<tr data-row="${esc(r.category)}"><td class="nowrap">${esc(r.category)}${r.added ? ' <span class="tag">new</span>' : ''}</td><td class="num">${def}</td>${cells}<td class="num" data-yt="${esc(r.category)}"></td></tr>`;
+  };
+
+  function render() {
+    const rows = pjApply(base, pending);
+    const inc = rows.filter(r => r.kind === 'income'), exp = rows.filter(r => r.kind === 'expense');
+    const missing = CATEGORIES.filter(c => !c.archived && (c.kind === 'income' || c.kind === 'expense') && !rows.some(r => r.category === c.name));
+    view.innerHTML = `
+      <h1>12-month projection</h1>
+      <div id="pj-pending"></div>
+      <div class="grid" id="pj-stats"></div>
+      <div class="card"><div class="row" style="justify-content:space-between"><h2>Cash at the end of each month</h2><span class="small muted" id="pj-low"></span></div>
+        <div id="pj-chart"></div>
+        <p class="small muted">Starts from <b>cash after cards</b> today: ${money(base.start.cash)} spending cash − ${money(base.start.cardsOwed)} owed on cards = <b>${money(base.start.balance)}</b>.
+          The budget counts a card purchase when you make it, so card balances are money already spent. ${monthLabel(months[0])} counts only what's still to come this month.</p>
+      </div>
+      <div class="card"><div class="row" style="justify-content:space-between"><h2>Plan</h2>
+        <label class="row small" style="margin:0"><input type="checkbox" id="pj-unb" ${useUnb() ? 'checked' : ''}> Include spending with no budget (${money(base.unbudgeted.monthlyAverage, { whole: true })}/mo, 3-month average)</label></div>
+        <p class="small muted">Type in any cell to try a what-if. A month cell changes just that month; the “Per month” column changes every month without its own amount. Clear a month cell to go back to the plan.
+          Nothing is saved until you press <b>Save to budget</b>. Cell shading: <span class="pj-key b-default">planned / month</span> <span class="pj-key b-schedule">from income schedule</span> <span class="pj-key b-override">just this month</span> <span class="pj-key b-edited">unsaved</span></p>
+        <div class="table-scroll"><table class="pj-table">
+          <thead><tr><th>Category</th><th class="num">Per month</th>${months.map((m, i) => `<th class="num">${monthLabel(m)}${i === 0 ? '<div class="small muted">rest of month</div>' : ''}</th>`).join('')}<th class="num">12-month total</th></tr></thead>
+          <tbody><tr class="pj-sec"><td colspan="${months.length + 3}">Income</td></tr>${inc.map(rowHtml).join('') || `<tr><td colspan="${months.length + 3}" class="muted">No income planned. Add an income source on <a href="#cashflow">Cash &amp; bills</a> or a category below.</td></tr>`}
+          <tr class="pj-sec"><td colspan="${months.length + 3}">Spending</td></tr>${exp.map(rowHtml).join('') || `<tr><td colspan="${months.length + 3}" class="muted">No spending planned yet.</td></tr>`}
+          <tr id="pj-unb-row"><td class="nowrap muted">No budget (3-mo avg)</td><td class="num muted">${money(base.unbudgeted.monthlyAverage, { whole: true })}</td>${months.map(() => '<td class="num muted" data-unb></td>').join('')}<td class="num muted" data-unb-total></td></tr></tbody>
+          <tbody id="pj-totals"></tbody>
+        </table></div>
+        ${missing.length ? `<div class="row" style="margin-top:10px"><select id="pj-add-cat">${['income', 'expense'].map(k => `<optgroup label="${k === 'income' ? 'Income' : 'Spending'}">${missing.filter(c => c.kind === k).map(c => `<option>${esc(c.name)}</option>`).join('')}</optgroup>`).join('')}</select>
+          <input type="number" id="pj-add-amt" placeholder="Per month" style="width:120px"><button id="pj-add">Add to plan</button></div>` : ''}
+        ${base.unbudgeted.categories.length ? `<details style="margin-top:8px"><summary class="small">What's in “No budget”</summary><table class="small">${base.unbudgeted.categories.map(c => `<tr><td>${esc(c.category)}</td><td class="num">${money(c.monthlyAverage)}/mo</td></tr>`).join('')}</table></details>` : ''}
+      </div>`;
+    wire();
+    recompute();
+  }
+
+  function recompute() {
+    const rows = pjApply(base, pending);
+    const unb = useUnb() ? base.unbudgeted.monthlyAverage : 0;
+    const totals = pjSummarize(months, rows, base.start.balance, unb, base.unbudgeted.spentThisMonth);
+    const saved = pjSummarize(months, base.rows, base.start.balance, unb, base.unbudgeted.spentThisMonth);
+    const lowest = totals.reduce((lo, t) => (t.endBalance < lo.endBalance ? t : lo), totals[0]);
+    const end = totals[totals.length - 1];
+    const sum = k => totals.reduce((s, t) => s + t[k], 0);
+    const firstNeg = totals.find(t => t.endBalance < 0);
+    const delta = r2c(end.endBalance - saved[saved.length - 1].endBalance);
+
+    $('#pj-stats').innerHTML = `
+      <div class="card stat"><div class="label">Cash after cards today</div><div class="value">${money(base.start.balance, { whole: true })}</div></div>
+      <div class="card stat"><div class="label">End of ${monthLabel(end.month)}</div><div class="value ${end.endBalance < 0 ? 'neg-strong' : ''}">${money(end.endBalance, { whole: true })}</div>
+        <div class="small muted">${pending.size ? `${delta >= 0 ? '+' : '−'}${money(Math.abs(delta), { whole: true })} vs. your saved budget` : `${end.endBalance >= base.start.balance ? '+' : '−'}${money(Math.abs(end.endBalance - base.start.balance), { whole: true })} over 12 months`}</div></div>
+      <div class="card stat"><div class="label">Lowest month-end</div><div class="value ${lowest.endBalance < 0 ? 'neg-strong' : ''}">${money(lowest.endBalance, { whole: true })}</div><div class="small muted">${monthLabel(lowest.month)}</div></div>
+      <div class="card stat"><div class="label">12 months: in − out</div><div class="value">${money(sum('income'), { whole: true })} − ${money(sum('spending'), { whole: true })}</div></div>`;
+    $('#pj-low').innerHTML = firstNeg ? `<span class="tag bad">▲ below $0 at the end of ${monthLabel(firstNeg.month)}</span>` : '<span class="tag good">✓ stays above $0</span>';
+    $('#pj-chart').innerHTML = projectionChart(totals);
+    $('#pj-pending').innerHTML = pending.size ? `<div class="notice row" style="justify-content:space-between"><span><b>${pending.size} unsaved change${pending.size === 1 ? '' : 's'}</b> (what-if). Your budget hasn't changed yet.</span>
+      <span class="row"><button id="pj-discard">Discard</button><button class="primary" id="pj-save">Save to budget</button></span></div>` : '';
+    if (pending.size) { $('#pj-discard').onclick = () => { pending.clear(); render(); }; $('#pj-save').onclick = save; }
+
+    for (const r of rows) {
+      const cell = $(`[data-yt="${CSS.escape(r.category)}"]`);
+      if (cell) cell.textContent = money(r.cells.reduce((s, c) => s + pjResolve(c, r.defaultAmount).amount, 0), { whole: true });
+    }
+    $('#pj-unb-row').hidden = !unb;
+    $$('[data-unb]').forEach((td, i) => { td.textContent = money(i === 0 ? Math.max(0, unb - base.unbudgeted.spentThisMonth) : unb, { whole: true }); });
+    $('[data-unb-total]').textContent = money(unb * 12, { whole: true });
+    const line = (label, key, cls = '') => `<tr class="${cls}"><td>${label}</td><td></td>${totals.map(t => `<td class="num ${key === 'endBalance' && t.endBalance < 0 ? 'neg-strong' : key === 'net' && t.net > 0 ? 'pos' : ''}">${key === 'net' && t.net > 0 ? '+' : ''}${money(t[key], { whole: true })}</td>`).join('')}
+      <td class="num">${key === 'endBalance' ? '' : money(sum(key), { whole: true })}</td></tr>`;
+    $('#pj-totals').innerHTML = line('Income', 'income', 'total') + line('Spending', 'spending') + line('Net', 'net') + line('<b>Cash at month end</b>', 'endBalance', 'total');
+  }
+
+  function edit(key, raw, input) {
+    const [cat, month] = key.split('|');
+    const row = base.rows.find(r => r.category === cat);
+    const savedVal = !row ? null : month ? row.cells.find(c => c.month === month).override : row.defaultAmount;
+    const val = raw === '' ? null : Number(raw);
+    if (val === savedVal || (val === null && savedVal === undefined)) pending.delete(key); else pending.set(key, val);
+    if (input) {
+      // Re-show what the cell resolves to (e.g. clearing a month falls back to the plan) without re-rendering the grid.
+      const rows = pjApply(base, pending);
+      const r = rows.find(x => x.category === cat);
+      if (month) {
+        const { amount, basis } = pjResolve(r.cells.find(c => c.month === month), r.defaultAmount);
+        input.value = basis === 'none' ? '' : amount;
+      } else {
+        // A new per-month amount shows in every month that follows the plan.
+        $$(`[data-pjc="${CSS.escape(cat)}"]`).forEach(inp => { const c = r.cells.find(x => x.month === inp.dataset.m); const res = pjResolve(c, r.defaultAmount); if (res.basis === 'default' || res.basis === 'none') inp.value = res.basis === 'none' ? '' : res.amount; });
+      }
+      input.classList.toggle('b-edited', pending.has(key));
+    }
+    recompute();
+  }
+
+  function wire() {
+    $$('[data-pjc]').forEach(i => { i.classList.toggle('b-edited', pending.has(`${i.dataset.pjc}|${i.dataset.m}`)); i.onchange = () => edit(`${i.dataset.pjc}|${i.dataset.m}`, i.value.trim(), i); });
+    $$('[data-pjd]').forEach(i => { i.classList.toggle('b-edited', pending.has(`${i.dataset.pjd}|`)); i.onchange = () => edit(`${i.dataset.pjd}|`, i.value.trim(), i); });
+    $('#pj-unb').onchange = e => { localStorage.pjUnbudgeted = e.target.checked ? '1' : '0'; recompute(); };
+    if ($('#pj-add')) $('#pj-add').onclick = () => { const v = $('#pj-add-amt').value.trim(); if (v === '') return; pending.set(`${$('#pj-add-cat').value}|`, Number(v)); render(); };
+  }
+
+  async function save() {
+    try {
+      for (const [key, amount] of pending) {
+        const [category, month] = key.split('|');
+        await api('PUT', '/api/budgets', { category, month: month || null, amount });
+      }
+      toast(`Saved ${pending.size} change${pending.size === 1 ? '' : 's'} to your budget`);
+      route();
+    } catch (e) { fail(e); }
+  }
+
+  render();
+};
 
 // ---------- Income (10-month pay) ----------
 VIEWS.income = async view => {

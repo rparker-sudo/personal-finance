@@ -93,6 +93,13 @@ It never calls `/accounts/balance/get` (real-time Balance) or `/transactions/ref
 - Planned and actual net for the month.
 - "Planned / month" applies every month. "Just this month" overrides one month only, for example a 3-paycheck month, a holiday or a yearly bill. $0 means nothing is planned that month.
 
+**Projection** (12 months): where your budget takes your cash over the next year.
+- Starts from **cash after cards** today, and shows cash at the end of each month from this month through the same month next year.
+- Each month uses, in order: a "just this month" budget, then the income source's schedule (so no-paycheck summers and 3-payday months come out right), then "planned / month".
+- The current month counts only what's still to come (planned minus what's already been received or spent).
+- Optionally includes spending in categories with no budget, as a 3-month average.
+- **What-ifs**: type in any cell (one month) or the "Per month" column (every month). The chart and totals update right away, and nothing changes until you press **Save to budget**, which writes the edits as normal budget amounts. **Discard** throws them away.
+
 **Cash & bills**:
 - **Spending cash** is your checking balance (savings and churn accounts are left out; change this per account).
 - **Owed on credit cards** counts card purchases the moment you make them. **Cash after cards** is what's really yours today.
@@ -144,6 +151,7 @@ src/csv.js             CSV parsing, date/amount parsing, mapping
 src/categorize.js      rules + Plaid category mapping
 src/cashflow.js        bills/income schedules, card statements, cash projection
 src/insights.js        budget insights
+src/projection.js      12-month cash projection from the budget
 src/setup.js           one-time budget-setup.json import
 src/paySchedule.js     paydays on a 10-month schedule
 src/reports.js         overview, budgets, income, bonus tracker
