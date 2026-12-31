@@ -4,30 +4,39 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Personal Budget</title>
+  <script>try { const t = localStorage.theme; if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; if (localStorage.sidebar === 'collapsed') document.documentElement.classList.add('collapsed'); } catch {}</script>
+  <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="styles.css">
   <!-- Plaid Link must be loaded from Plaid's CDN (Plaid does not allow self-hosting it). -->
-  <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+  <script defer src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
 </head>
 <body>
-  <header>
-    <div class="brand">Personal Budget</div>
-    <nav id="nav">
-      <a href="#overview">Overview</a>
-      <a href="#cashflow">Cash &amp; bills</a>
-      <a href="#accounts">Accounts</a>
-      <a href="#transactions">Transactions</a>
-      <a href="#budgets">Budget</a>
-      <a href="#income">Income</a>
-      <a href="#bonuses">Bonuses</a>
-      <a href="#rules">Rules</a>
-      <a href="#settings">Settings</a>
-    </nav>
-    <div id="env-badge" class="badge"></div>
-  </header>
-  <div id="banner"></div>
-  <main id="view" aria-live="polite"></main>
+  <a class="skip" href="#view" onclick="document.getElementById('view').focus(); return false">Skip to content</a>
+  <div class="topbar"><button class="ghost iconly" id="nav-open" aria-label="Open menu" aria-expanded="false" aria-controls="sidebar"></button><span id="topbar-title">Personal Budget</span></div>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand"><span>Personal Budget</span><button class="ghost iconly" id="collapse" aria-label="Collapse or expand the sidebar"></button></div>
+      <nav id="nav" aria-label="Main"></nav>
+      <div class="side-foot"><button class="side-btn" id="theme"></button><div id="env-badge" class="badge"></div></div>
+    </aside>
+    <div>
+      <div id="banner"></div>
+      <main id="view" tabindex="-1"></main>
+    </div>
+  </div>
+  <div class="scrim" id="scrim"></div>
   <dialog id="modal"><div id="modal-body"></div></dialog>
   <div id="toast" role="status"></div>
+  <script src="icons.js"></script>
+  <script src="charts.js"></script>
   <script src="app.js"></script>
+  <script src="views/dashboard.js"></script>
+  <script src="views/accounts.js"></script>
+  <script src="views/transactions.js"></script>
+  <script src="views/cash-flow.js"></script>
+  <script src="views/budget.js"></script>
+  <script src="views/recurring.js"></script>
+  <script src="views/goals.js"></script>
+  <script src="start.js"></script>
 </body>
 </html>

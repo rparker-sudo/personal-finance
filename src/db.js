@@ -182,6 +182,66 @@ CREATE TABLE IF NOT EXISTS bonuses (
 );
 `;
 
+// Added with the dashboard redesign: tags, goals and daily balance history.
+const SCHEMA_V2 = `
+CREATE TABLE IF NOT EXISTS tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS transaction_tags (
+  transaction_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+  tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  PRIMARY KEY (transaction_id, tag_id)
+);
+CREATE TABLE IF NOT EXISTS balance_snapshots (
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  date TEXT NOT NULL,
+  balance REAL NOT NULL,
+  PRIMARY KEY (account_id, date)
+);
+CREATE TABLE IF NOT EXISTS goals (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL DEFAULT 'save',         -- save | paydown
+  name TEXT NOT NULL,
+  target_amount REAL,                        -- save
+  target_date TEXT,                          -- save
+  monthly REAL,                              -- planned contribution / payment per month
+  account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+  use_balance INTEGER NOT NULL DEFAULT 0,    -- save: the account's whole balance counts
+  apr REAL,                                  -- paydown
+  min_payment REAL,                          -- paydown
+  start_balance REAL,                        -- paydown: owed when the goal was created
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS goal_contributions (
+  id INTEGER PRIMARY KEY,
+  goal_id INTEGER NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+  date TEXT NOT NULL,
+  amount REAL NOT NULL,                      -- negative = taken out
+  note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tx_split_parent ON transactions(split_parent_id);
+
+-- Parts of a split must always add up to the original. If the bank changes the amount, or the original turns out
+-- to be a duplicate, the split is undone rather than left wrong.
+CREATE TRIGGER IF NOT EXISTS trg_split_amount AFTER UPDATE OF amount ON transactions
+WHEN NEW.is_split = 1 AND abs(NEW.amount - OLD.amount) > 0.004 BEGIN
+  DELETE FROM transactions WHERE split_parent_id = NEW.id;
+  UPDATE transactions SET is_split = 0, reviewed = 0 WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_split_dup AFTER UPDATE OF duplicate_of ON transactions
+WHEN NEW.is_split = 1 AND NEW.duplicate_of IS NOT NULL BEGIN
+  DELETE FROM transactions WHERE split_parent_id = NEW.id;
+  UPDATE transactions SET is_split = 0 WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_split_sync AFTER UPDATE OF date, pending, account_id ON transactions
+WHEN NEW.is_split = 1 BEGIN
+  UPDATE transactions SET date = NEW.date, pending = NEW.pending, account_id = NEW.account_id WHERE split_parent_id = NEW.id;
+END;
+`;
+
+/** Rows that count: not a hidden duplicate, and not the original of a split (its parts count instead). */
+const liveTx = (a = '') => { const p = a ? `${a}.` : ''; return `${p}duplicate_of IS NULL AND ${p}is_split = 0`; };
+/** Live rows that also belong in budgets and reports (you can exclude a transaction by hand). */
+const reportTx = (a = '') => `${liveTx(a)} AND ${a ? `${a}.` : ''}excluded = 0`;
+
 function openDb(file) {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new Database(file);
@@ -209,6 +269,17 @@ function migrate(db) {
   addTo('categories', 'role', 'TEXT');                           // reimbursable | reimbursement | NULL
   addTo('rules', 'direction', 'TEXT');                           // in | out | NULL (both)
   addTo('recurring', 'end_date', 'TEXT');
+  addTo('categories', 'grp', 'TEXT');           // group on the budget page; NULL = guessed from the name
+  addTo('categories', 'bucket', 'TEXT');        // fixed | nonmonthly | flex; NULL = guessed from the name
+  addTo('categories', 'rollover_from', 'TEXT'); // YYYY-MM the rollover starts; NULL = off
+  addTo('transactions', 'is_split', 'INTEGER NOT NULL DEFAULT 0');
+  addTo('transactions', 'split_parent_id', 'INTEGER REFERENCES transactions(id) ON DELETE CASCADE');
+  addTo('transactions', 'excluded', 'INTEGER NOT NULL DEFAULT 0');
+  if (!db.prepare('PRAGMA table_info(transactions)').all().some(c => c.name === 'reviewed')) {
+    db.exec('ALTER TABLE transactions ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0');
+    db.exec('UPDATE transactions SET reviewed = 1'); // history from before the review queue isn't "new"
+  }
+  db.exec(SCHEMA_V2);
 }
 
 function seed(db) {
@@ -247,4 +318,4 @@ function paycheckCategories(db) {
 }
 const inList = names => `(${names.map(n => `'${String(n).replace(/'/g, "''")}'`).join(',') || "''"})`;
 
-module.exports = { paycheckCategories, inList, openDb, getSettings, setSetting, backupDb, DEFAULT_CATEGORIES };
+module.exports = { liveTx, reportTx, paycheckCategories, inList, openDb, getSettings, setSetting, backupDb, DEFAULT_CATEGORIES };

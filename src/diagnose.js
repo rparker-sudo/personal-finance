@@ -75,13 +75,13 @@ async function diagnoseAccount(db, client, query, { limit = 15, today = new Date
     return report;
   }
   const localTxStmt = db.prepare(`SELECT id, plaid_transaction_id, source, date, amount, description, category, pending, duplicate_of, created_at
-                                  FROM transactions WHERE account_id = ? ORDER BY date DESC, id DESC LIMIT ?`);
+                                  FROM transactions WHERE account_id = ? AND split_parent_id IS NULL ORDER BY date DESC, id DESC LIMIT ?`);
   const plaidCache = {};
 
   for (const acct of matches) {
     const entry = { local_account: acct, local_latest_transactions: localTxStmt.all(acct.id, limit), findings: [] };
     entry.local_counts = db.prepare(`SELECT COUNT(*) total, SUM(pending) pending, SUM(duplicate_of IS NOT NULL) hidden_duplicates, MAX(date) latest_date
-                                     FROM transactions WHERE account_id = ?`).get(acct.id);
+                                     FROM transactions WHERE account_id = ? AND split_parent_id IS NULL`).get(acct.id);
     report.accounts.push(entry);
     if (acct.hidden) entry.findings.push('This account is marked hidden (that only affects balances/reports, not the Transactions list).');
     if (acct.source !== 'plaid' || !acct.item_id) { entry.findings.push('This is a CSV account, not a Plaid account.'); continue; }

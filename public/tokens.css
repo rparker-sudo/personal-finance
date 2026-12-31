@@ -1,0 +1,35 @@
+/* Design tokens. Components use these roles only; change values here. Checked for WCAG AA contrast. */
+:root {
+  color-scheme: light;
+  --bg: #f5f6f8; --surface: #ffffff; --surface-2: #f0f2f5; --border: #e3e6ea; --border-input: #868e98;
+  --text: #14171c; --text-2: #5b6470;
+  --accent: #1b64be; --accent-text: #ffffff; --accent-soft: #e6effb;
+  --good: #0a6b1a; --good-bg: #e7f6ea; --warn-text: #6b4a00; --warn-bg: #fff4d6; --bad: #b82323; --bad-bg: #fdecec;
+  /* Chart series, in fixed order. c0 is "other". */
+  --c1: #257de0; --c2: #f47230; --c3: #00b894; --c4: #f2a600; --c5: #ee7fac; --c6: #008a17; --c7: #6a4ce2; --c8: #ec4647; --c0: #9aa1ab;
+  --grid: #e7e7e7; --muted-bar: #d6d9de;
+  --shadow: 0 1px 2px rgba(16,24,40,.05); --shadow-pop: 0 12px 32px rgba(16,24,40,.18);
+  --r-sm: 6px; --r-md: 8px; --r-lg: 12px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #101214; --surface: #191919; --surface-2: #24272b; --border: #303338; --border-input: #767d87;
+    --text: #efefef; --text-2: #a3a9b2;
+    --accent: #6aabf1; --accent-text: #0b0b0b; --accent-soft: #1b2c42;
+    --good: #53c556; --good-bg: #14301a; --warn-text: #f5d37a; --warn-bg: #3a2f10; --bad: #ff8a8a; --bad-bg: #3a1a1a;
+    --c1: #338ced; --c2: #e76624; --c3: #00a888; --c4: #d28e05; --c5: #e24d8b; --c6: #0aac23; --c7: #9887ef; --c8: #eb6263; --c0: #7b828c;
+    --grid: #303030; --muted-bar: #3a3e44;
+    --shadow: none; --shadow-pop: 0 12px 32px rgba(0,0,0,.5);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #101214; --surface: #191919; --surface-2: #24272b; --border: #303338; --border-input: #767d87;
+  --text: #efefef; --text-2: #a3a9b2;
+  --accent: #6aabf1; --accent-text: #0b0b0b; --accent-soft: #1b2c42;
+  --good: #53c556; --good-bg: #14301a; --warn-text: #f5d37a; --warn-bg: #3a2f10; --bad: #ff8a8a; --bad-bg: #3a1a1a;
+  --c1: #338ced; --c2: #e76624; --c3: #00a888; --c4: #d28e05; --c5: #e24d8b; --c6: #0aac23; --c7: #9887ef; --c8: #eb6263; --c0: #7b828c;
+  --grid: #303030; --muted-bar: #3a3e44;
+  --shadow: none; --shadow-pop: 0 12px 32px rgba(0,0,0,.5);
+}

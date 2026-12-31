@@ -1,0 +1,37 @@
+feature,area,priority,original,clone,notes
+Dashboard with widgets you can hide and reorder,dashboard,must,yes,yes,
+Net worth over time,accounts,must,yes,yes,recorded daily; earlier days are worked out from transactions
+Accounts grouped by kind with balance trends,accounts,must,yes,yes,
+Link banks and sync,accounts,must,yes,yes,existing Plaid slots and CSV import kept
+Search and filter transactions,transactions,must,yes,yes,
+Change a category and create a rule,transactions,must,yes,yes,
+Review queue,transactions,must,yes,yes,
+Split a transaction,transactions,must,yes,yes,
+Tags and notes,transactions,should,yes,yes,
+Bulk edit,transactions,should,yes,yes,category; tag; reviewed; counted
+Leave a transaction out of reports,transactions,should,yes,yes,
+Rename a merchant,transactions,should,yes,no,
+Attach receipts,transactions,could,yes,no,
+Rules that match on amount or account and set tags,rules,should,yes,partial,rules match text and direction and set a category only
+Income and spending by month quarter or year,cash flow,must,yes,yes,
+Flow diagram,cash flow,should,yes,yes,
+Reports by category group or merchant,reports,must,yes,yes,
+Save a report,reports,could,yes,partial,filters live in the address so a report can be bookmarked
+Budget by category in groups,budget,must,yes,yes,
+Flex budget with one number,budget,must,yes,yes,
+Rollover,budget,should,yes,yes,
+Suggested budget amounts,budget,should,yes,yes,
+Move money between budgets,budget,could,yes,no,change the two amounts by hand
+Recurring calendar and list,recurring,must,yes,yes,
+Find recurring charges automatically,recurring,should,yes,yes,
+Save-up goals,goals,must,yes,yes,
+Pay-down goals with payoff date,goals,should,yes,yes,
+Light and dark themes,general,should,yes,yes,
+Phone layout,general,should,yes,yes,responsive web page; no native app
+Investment holdings and performance,investments,should,yes,skip,needs a paid Plaid product
+Shared household logins,general,should,yes,skip,runs on one computer with no accounts
+AI assistant,general,could,yes,skip,would send financial data to an outside service
+Credit score,general,could,yes,skip,needs a credit bureau
+60-day cash forecast,forecast,could,no,yes,already in this app
+Income year for a 10-month pay schedule,income,could,no,yes,already in this app
+Bank bonus tracker,bonuses,could,no,yes,already in this app

@@ -11,7 +11,7 @@ const MATCH_WINDOW_DAYS = 3;
 function findCrossSourceMatch(db, { accountId, date, amount, otherSource }) {
   const rows = db.prepare(`
     SELECT t.* FROM transactions t
-    WHERE t.account_id = ? AND t.source = ? AND t.duplicate_of IS NULL AND t.pending = 0
+    WHERE t.account_id = ? AND t.source = ? AND t.duplicate_of IS NULL AND t.split_parent_id IS NULL AND t.pending = 0
       AND abs(t.amount - ?) < 0.005
       AND abs(julianday(t.date) - julianday(?)) <= ?
       ${otherSource === 'plaid'
@@ -20,6 +20,22 @@ function findCrossSourceMatch(db, { accountId, date, amount, otherSource }) {
     ORDER BY abs(julianday(t.date) - julianday(?)) ASC, t.id ASC LIMIT 1
   `).all(accountId, otherSource, amount, date, MATCH_WINDOW_DAYS, date);
   return rows[0] || null;
+}
+
+/**
+ * One stored transaction is replacing another (a pending charge posted, or Plaid's copy took over from a CSV row):
+ * keep what you did to it. Splits only move if the amount is unchanged, since the parts must add up.
+ */
+function carryOver(db, from, toId, toAmount) {
+  db.prepare(`UPDATE transactions SET notes = COALESCE(notes, ?), reviewed = MAX(reviewed, ?), excluded = MAX(excluded, ?) WHERE id = ?`)
+    .run(from.notes, from.reviewed, from.excluded, toId);
+  db.prepare('INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) SELECT ?, tag_id FROM transaction_tags WHERE transaction_id = ?').run(toId, from.id);
+  if (from.is_split && Math.abs(from.amount - toAmount) < 0.005) {
+    db.prepare(`UPDATE transactions SET split_parent_id = @to, date = p.date, pending = p.pending, source = p.source
+      FROM (SELECT date, pending, source FROM transactions WHERE id = @to) p WHERE split_parent_id = @from`).run({ to: toId, from: from.id });
+    db.prepare('UPDATE transactions SET is_split = 0 WHERE id = ?').run(from.id);
+    db.prepare('UPDATE transactions SET is_split = 1 WHERE id = ?').run(toId);
+  }
 }
 
 /** Import CSV transactions into an account. Plaid stays canonical when both sources have the same transaction. */
@@ -109,7 +125,8 @@ function applyPlaidChanges(db, accountMap, { added = [], modified = [], removed 
         if (csvMatch && csvMatch.category_locked) { category = csvMatch.category; category_locked = 1; }
       }
       const info = ins.run({ ...row, category, category_locked });
-      if (csvMatch) { markDup.run(info.lastInsertRowid, csvMatch.id); counts.matchedCsv++; }
+      if (pendingPrev) carryOver(db, pendingPrev, info.lastInsertRowid, row.amount);
+      if (csvMatch) { carryOver(db, db.prepare('SELECT * FROM transactions WHERE id = ?').get(csvMatch.id), info.lastInsertRowid, row.amount); markDup.run(info.lastInsertRowid, csvMatch.id); counts.matchedCsv++; }
       counts.added++;
     }
     for (const t of modified) {
