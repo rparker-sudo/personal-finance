@@ -162,6 +162,30 @@ CREATE TABLE IF NOT EXISTS recurring (
 -- Plaid category code (detailed like FOOD_AND_DRINK_GROCERIES, or primary like FOOD_AND_DRINK) -> your category.
 CREATE TABLE IF NOT EXISTS category_map (plaid_code TEXT PRIMARY KEY, category TEXT NOT NULL);
 
+-- Set-aside funds: money saved monthly for an occasional bill. See src/funds.js.
+CREATE TABLE IF NOT EXISTS funds (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  category TEXT NOT NULL UNIQUE,              -- the spending category this fund pays for
+  account_id INTEGER REFERENCES accounts(id), -- savings account that holds the vault
+  monthly_amount REAL NOT NULL,
+  contribution_day INTEGER NOT NULL DEFAULT 1,
+  from_cash INTEGER NOT NULL DEFAULT 1,       -- the monthly amount leaves spending cash
+  to_cash INTEGER NOT NULL DEFAULT 1,         -- the money returns to spending cash once the bill is charged
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS fund_entries (
+  id INTEGER PRIMARY KEY,
+  fund_id INTEGER NOT NULL REFERENCES funds(id) ON DELETE CASCADE,
+  date TEXT NOT NULL,
+  kind TEXT NOT NULL,                         -- opening | contribution | adjust | release
+  amount REAL NOT NULL,
+  month TEXT,                                 -- contributions only: YYYY-MM, at most one per month
+  transaction_id INTEGER,                     -- release matched to this transfer
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (fund_id, month)
+);
+
 CREATE TABLE IF NOT EXISTS bonuses (
   id INTEGER PRIMARY KEY,
   bank TEXT NOT NULL,

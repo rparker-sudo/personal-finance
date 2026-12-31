@@ -8,6 +8,7 @@ const { importCsvTransactions } = require('./ledger');
 const { reapplyRules, loadContext, categorize } = require('./categorize');
 const reports = require('./reports');
 const cashflow = require('./cashflow');
+const funds = require('./funds');
 const { insights } = require('./insights');
 
 const bankKey = s => String(s || '').trim().toLowerCase();
@@ -98,6 +99,7 @@ function createApp({ db, config, plaid }) {
     if (!a || a.source !== 'csv') throw bad('Only CSV accounts can be deleted (Plaid accounts can be hidden)');
     db.transaction(() => {
       db.prepare('UPDATE bonuses SET account_id = NULL WHERE account_id = ?').run(a.id);
+      db.prepare('UPDATE funds SET account_id = NULL WHERE account_id = ?').run(a.id);
       db.prepare('UPDATE transactions SET duplicate_of = NULL WHERE duplicate_of IN (SELECT id FROM transactions WHERE account_id = ?)').run(a.id);
       db.prepare('DELETE FROM transactions WHERE account_id = ?').run(a.id);
       db.prepare('DELETE FROM accounts WHERE id = ?').run(a.id);
@@ -199,7 +201,7 @@ function createApp({ db, config, plaid }) {
       if (nn && nn !== old) {
         if (db.prepare('SELECT 1 FROM categories WHERE name = ?').get(nn)) throw bad(`"${nn}" already exists. Merge by moving transactions, then archive this one.`);
         db.prepare('UPDATE categories SET name = ? WHERE name = ?').run(nn, old);
-        for (const t of ['transactions', 'budgets', 'rules', 'recurring', 'category_map']) db.prepare(`UPDATE ${t} SET category = ? WHERE category = ?`).run(nn, old);
+        for (const t of ['transactions', 'budgets', 'rules', 'recurring', 'category_map', 'funds']) db.prepare(`UPDATE ${t} SET category = ? WHERE category = ?`).run(nn, old);
       }
     })();
   }));
@@ -297,6 +299,57 @@ function createApp({ db, config, plaid }) {
     const to = isDate(req.query.to) ? req.query.to : cashflow.addDays(today, 45);
     return cashflow.calendar(db, { from, to, today });
   }));
+  // ---- Set-aside funds ----
+  const amountOf = (v, label) => { const n = Number(v); if (v === '' || v === null || v === undefined || !Number.isFinite(n) || n < 0) throw bad(`${label} must be a number, 0 or more`); return n; };
+  const fundOr400 = id => { const f = db.prepare('SELECT * FROM funds WHERE id = ?').get(+id); if (!f) throw bad('Unknown fund'); return f; };
+  function cleanFund(b, isNew) {
+    const out = {};
+    if (isNew || b.name !== undefined) { out.name = String(b.name || '').trim(); if (!out.name) throw bad('Name is required'); }
+    if (isNew || b.monthly_amount !== undefined) out.monthly_amount = amountOf(b.monthly_amount, 'Monthly amount');
+    if (b.contribution_day !== undefined) {
+      out.contribution_day = Number(b.contribution_day);
+      if (!Number.isInteger(out.contribution_day) || out.contribution_day < 1 || out.contribution_day > 31) throw bad('Day of the month must be 1 to 31');
+    }
+    if (b.account_id !== undefined) out.account_id = b.account_id ? accountOr400(b.account_id).id : null;
+    for (const f of ['from_cash', 'to_cash']) if (b[f] !== undefined) out[f] = b[f] ? 1 : 0;
+    return out;
+  }
+  app.get('/api/funds', h(() => funds.listFunds(db)));
+  app.post('/api/funds', h(req => {
+    const b = req.body || {}, today = new Date().toISOString().slice(0, 10);
+    const f = cleanFund(b, true), category = String(b.category || '').trim();
+    const opening = amountOf(b.opening_amount ?? 0, 'Amount in the vault'), date = b.opening_date || today;
+    if (!category) throw bad('Category is required');
+    if (!isDate(date) || date > today) throw bad('The opening date must be today or earlier');
+    if (db.prepare('SELECT 1 FROM funds WHERE category = ?').get(category)) throw bad(`${category} already has a fund`);
+    return db.transaction(() => {
+      const cat = db.prepare('SELECT * FROM categories WHERE name = ?').get(category);
+      if (cat && cat.kind !== 'expense') throw bad(`${category} is not a spending category`);
+      if (cat) db.prepare('UPDATE categories SET archived = 0 WHERE name = ?').run(category);
+      else db.prepare(`INSERT INTO categories (name, kind, sort) VALUES (?, 'expense', 100)`).run(category);
+      const row = { ...f, category }, cols = Object.keys(row);
+      const id = Number(db.prepare(`INSERT INTO funds (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).run(...cols.map(c => row[c])).lastInsertRowid);
+      db.prepare(`INSERT INTO fund_entries (fund_id, date, kind, amount) VALUES (?, ?, 'opening', ?)`).run(id, date, opening);
+      return { id };
+    })();
+  }));
+  app.put('/api/funds/:id', h(req => {
+    const f = fundOr400(req.params.id), r = cleanFund(req.body || {}, false), cols = Object.keys(r);
+    funds.syncFund(db, f, new Date().toISOString().slice(0, 10)); // deposits already due keep the old amount
+    if (cols.length) db.prepare(`UPDATE funds SET ${cols.map(c => `${c} = ?`).join(', ')} WHERE id = ?`).run(...cols.map(c => r[c]), f.id);
+  }));
+  app.delete('/api/funds/:id', h(req => { db.prepare('DELETE FROM funds WHERE id = ?').run(+req.params.id); }));
+  app.post('/api/funds/:id/release', h(req => { funds.release(db, fundOr400(req.params.id).id); }));
+  app.post('/api/funds/:id/balance', h(req => { funds.setVaultBalance(db, fundOr400(req.params.id).id, amountOf(req.body.amount, 'Amount in the vault')); }));
+  app.put('/api/funds/:id/entries/:entryId', h(req => {
+    const e = db.prepare('SELECT * FROM fund_entries WHERE id = ? AND fund_id = ?').get(+req.params.entryId, +req.params.id);
+    if (!e) throw bad('Unknown entry');
+    const amount = e.kind === 'adjust' ? Number(req.body.amount) : amountOf(req.body.amount, 'Amount');
+    if (!Number.isFinite(amount)) throw bad('Amount must be a number');
+    // Kept even at $0, so a skipped month or an unmatched transfer isn't added again.
+    db.prepare('UPDATE fund_entries SET amount = ? WHERE id = ?').run(amount, e.id);
+  }));
+
   app.get('/api/income/sources', h(() => cashflow.incomeBySource(db)));
   app.get('/api/insights', h(() => insights(db)));
 

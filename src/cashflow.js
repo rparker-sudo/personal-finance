@@ -27,6 +27,15 @@ function activeMonths(item) {
   return new Set(String(item.active_months || '1,2,3,4,5,6,7,8,9,10,11,12').split(',').map(Number).filter(n => n >= 1 && n <= 12));
 }
 
+/** Bills at least 4 months apart (property tax, insurance): often paid well before the due date, on whichever card suits. */
+function isInfrequent(item) {
+  const step = MONTH_STEP[item.frequency];
+  if (!step) return false;
+  if (step >= 6) return true;
+  const m = [...activeMonths(item)].sort((a, b) => a - b);
+  return m.every((x, i) => (i + 1 < m.length ? m[i + 1] - x : m[0] + 12 - x) >= 4);
+}
+
 /** Scheduled dates of a recurring item within [from, to]. Months not in active_months are skipped. */
 function occurrences(item, from, to) {
   if (item.frequency === 'irregular' || !item.anchor_date) return []; // tracked, but no fixed dates
@@ -66,7 +75,8 @@ function candidateTransactions(db, item, from, to) {
   let sql = `SELECT id, date, amount, description, merchant, account_id FROM transactions
     WHERE duplicate_of IS NULL AND date BETWEEN ? AND ? AND ${match}
       AND amount ${item.direction === 'in' ? '> 0' : '< 0'}`;
-  if (item.account_id) { sql += ' AND account_id = ?'; args.push(item.account_id); }
+  if (item.account_id && item.pay_method === 'card' && isInfrequent(item)) sql += " AND account_id IN (SELECT id FROM accounts WHERE type = 'credit')";
+  else if (item.account_id) { sql += ' AND account_id = ?'; args.push(item.account_id); }
   return db.prepare(sql + ' ORDER BY date').all(...args);
 }
 
@@ -81,11 +91,13 @@ function expectedAmount(db, item) {
 /**
  * Occurrences in [from, to] with paid/received status. Each transaction is used for at most one
  * occurrence, matched to the nearest scheduled date within a window (±6 days, ±10 for monthly+).
+ * Infrequent bills can also be paid up to 45 days early, if the amount is close to what's expected.
  */
 function scheduleWithStatus(db, item, from, to, today = todayStr()) {
   const window = DAY_STEP[item.frequency] === 7 ? 3 : MONTH_STEP[item.frequency] ? 10 : 6;
   const dates = occurrences(item, from, to);
-  const txs = candidateTransactions(db, item, addDays(from, -window), addDays(to, window));
+  const early = isInfrequent(item) ? 45 : window;
+  const txs = candidateTransactions(db, item, addDays(from, -early), addDays(to, window));
   const used = new Set();
   const amount = expectedAmount(db, item);
   return dates.map(date => {
@@ -93,7 +105,8 @@ function scheduleWithStatus(db, item, from, to, today = todayStr()) {
     for (const t of txs) {
       if (used.has(t.id)) continue;
       const gap = Math.abs(daysBetween(date, t.date));
-      if (gap <= window && (!best || gap < best.gap)) best = { ...t, gap };
+      const paidEarly = t.date < date && gap <= early && Math.abs(Math.abs(t.amount) - amount) <= amount * 0.25;
+      if ((gap <= window || paidEarly) && (!best || gap < best.gap)) best = { ...t, gap };
     }
     if (best) used.add(best.id);
     let status;
@@ -197,14 +210,30 @@ function typicalPaycheck(db, today) {
  * Inflows: income sources (or, if none are set up, the pay schedule in Settings × typical paycheck).
  * Outflows: unpaid bills drafted from cash, and credit card payments on their due dates.
  * Bills charged to a card hit the card, then cash on the card's due date.
+ * Set-aside funds are never spending cash: monthly deposits leave it, and the fund's money comes back to
+ * cover its bill.
  */
 function projection(db, { days = 60, today = todayStr() } = {}) {
   const settings = getSettings(db);
   const end = addDays(today, days);
   const cash = cashAccounts(db);
   const cashIds = new Set(cash.map(a => a.id));
-  const startBalance = r2(cash.reduce((s, a) => s + (a.current_balance || 0), 0));
+  const funds = require('./funds').listFunds(db, { today });
+  const reserved = r2(funds.filter(f => f.inCashAccount).reduce((s, f) => s + f.vault, 0));
+  const startBalance = r2(cash.reduce((s, a) => s + (a.current_balance || 0), 0) - reserved);
   const events = [];
+  // The part of a scheduled bill its fund will cover (0 when there is no fund).
+  const fundCover = (recurringId, date) => {
+    for (const f of funds) {
+      const b = f.returnsToCash && f.bills.find(x => x.recurringId === recurringId && x.date === date);
+      if (b && b.covered > 0) return { amount: b.covered, label: `From ${f.name} fund`, fundId: f.id };
+    }
+    return null;
+  };
+  for (const f of funds) {
+    if (f.returnsToCash && f.toMove > 0) events.push({ date: today, amount: f.toMove, label: `Move from ${f.name} fund (already charged)`, kind: 'fund', fundId: f.id });
+    if (f.drawsFromCash) for (const d of f.deposits) if (d <= end) events.push({ date: d, amount: -f.monthly_amount, label: `Set aside for ${f.name}`, kind: 'fund', fundId: f.id });
+  }
   const items = db.prepare('SELECT * FROM recurring WHERE active = 1').all();
 
   for (const item of items) {
@@ -219,6 +248,8 @@ function projection(db, { days = 60, today = todayStr() } = {}) {
       } else if (item.pay_method === 'cash') {
         if (item.account_id && !cashIds.has(item.account_id)) continue;
         events.push({ date, amount: -o.amount, label: item.name, kind: 'bill', recurringId: item.id, autopay: Boolean(item.autopay), late: o.status === 'late' });
+        const cover = fundCover(item.id, date);
+        if (cover) events.push({ date, kind: 'fund', ...cover });
       }
     }
   }
@@ -239,11 +270,13 @@ function projection(db, { days = 60, today = todayStr() } = {}) {
       events.push({ date: late ? today : c.nextDueDate, amount: -c.amountDue, label: `${c.institution} ${c.name} payment${late ? ' (due ' + c.nextDueDate + ', not seen yet)' : ''}`,
         kind: 'card', estimate: true, accountId: c.accountId });
     }
-    if (c.followingDueDate && c.followingDueDate <= end && c.chargesSinceClose > 0) {
+    if (c.followingDueDate && c.followingDueDate <= end) {
       // Bills scheduled on this card before its next close also land on that statement.
       const cardBills = items.filter(i => i.direction === 'out' && i.pay_method === 'card' && i.account_id === c.accountId)
-        .flatMap(i => scheduleWithStatus(db, i, addDays(today, 1), c.nextStatementCloseDate, today).filter(o => o.status === 'upcoming').map(o => o.amount));
-      const amt = r2(c.chargesSinceClose + cardBills.reduce((s, a) => s + a, 0));
+        .flatMap(i => scheduleWithStatus(db, i, addDays(today, 1), c.nextStatementCloseDate, today).filter(o => o.status === 'upcoming').map(o => ({ ...o, cover: fundCover(i.id, o.date) })));
+      const amt = r2(c.chargesSinceClose + cardBills.reduce((s, o) => s + o.amount, 0));
+      if (amt <= 0) continue;
+      for (const o of cardBills) if (o.cover) events.push({ date: c.followingDueDate, kind: 'fund', ...o.cover });
       events.push({ date: c.followingDueDate, amount: -amt, label: `${c.institution} ${c.name} payment (statement still open, so far)`, kind: 'card', estimate: true, accountId: c.accountId });
     }
   }
@@ -260,6 +293,8 @@ function projection(db, { days = 60, today = todayStr() } = {}) {
   const beforeNextIncome = nextIncome ? series.filter(s => s.date < nextIncome.date) : series;
   const lowBeforeIncome = beforeNextIncome.reduce((m, s) => (s.balance < m ? s.balance : m), startBalance);
 
+  // Card balances already include charges a fund will pay for, so that money counts toward "after cards".
+  const fundsToMove = r2(funds.filter(f => f.returnsToCash).reduce((s, f) => s + f.toMove, 0));
   const cardsOwed = r2(cardAccounts(db).reduce((s, c) => s + (c.current_balance || 0), 0));
   return {
     today, end, startBalance, events, series, lowest: low,
@@ -267,7 +302,7 @@ function projection(db, { days = 60, today = todayStr() } = {}) {
     // What you could spend today without dipping below $0 before the next paycheck, if everything goes as scheduled.
     safeToSpendBeforeNextIncome: r2(Math.max(0, lowBeforeIncome)),
     cash: { accounts: cash.map(a => ({ id: a.id, name: a.name, institution: a.institution_name, balance: a.current_balance })),
-      total: startBalance, cardsOwed, afterCards: r2(startBalance - cardsOwed) },
+      total: startBalance, cardsOwed, fundsToMove, reserved, afterCards: r2(startBalance - cardsOwed + fundsToMove) },
     cards,
   };
 }

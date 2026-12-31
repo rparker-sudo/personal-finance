@@ -101,12 +101,21 @@ It never calls `/accounts/balance/get` (real-time Balance) or `/transactions/ref
 - **Credit cards**: on each card, choose *Set days* and enter its statement closing day, its payment due day, and the account it's paid from. The app estimates the statement balance and amount due from your balance and transactions; charges after the closing date roll into the next due date.
 - **Bills** and **Income sources**: weekly, every 2 weeks, twice a month, monthly, quarterly, every 6 months, yearly, or irregular. You can also limit them to certain months. Each payment is matched by description or category and marked paid, late or missed. "Found in your transactions" suggests repeating charges and deposits you haven't set up yet.
 
+**Set-aside funds** (Cash & bills): for bills that come once or twice a year, such as property tax or insurance, that you save for monthly in a savings vault.
+1. **+ Add fund**: the monthly amount, the savings account, and what the vault holds now. If you've paid the bill but haven't moved the money yet, enter the vault's balance as of the day *before* you paid.
+2. **Add the bill** from the fund's card. If the due dates aren't exactly six months apart, choose *Monthly* and check only the due months. The fund shows whether you're on track and what would fix a shortfall.
+3. Each month's deposit is added on its day. Banks don't share vault balances, so the app assumes it happened; under **Edit** you can enter what the vault really holds or set a skipped deposit to 0.
+4. When the bill is charged (in the fund's category), the fund pays for it: the budget doesn't go over, and "Cash after cards" doesn't drop. You're reminded to move the money out of the vault. A matching transfer out of savings marks that done, or press **I moved it**.
+
+In the budget, the month's cost is the amount you set aside, not the bill. The spending charts on Overview still show the bill in the month it was charged.
+
 **Insights** (Overview and Budget):
 - categories over budget or on pace to go over, and budgets that are always over or always under
 - spending with no budget
 - last month's net, and reimbursements still owed
 - new and yearly subscriptions
 - 3-payday and no-payday months
+- set-aside funds that are short, covered, or ready to be moved
 - low or negative projected cash, and card payments due soon
 - uncategorized transactions
 
@@ -143,6 +152,7 @@ src/ledger.js          inserting Plaid/CSV transactions with dedupe
 src/csv.js             CSV parsing, date/amount parsing, mapping
 src/categorize.js      rules + Plaid category mapping
 src/cashflow.js        bills/income schedules, card statements, cash projection
+src/funds.js           set-aside funds for occasional bills
 src/insights.js        budget insights
 src/setup.js           one-time budget-setup.json import
 src/paySchedule.js     paydays on a 10-month schedule

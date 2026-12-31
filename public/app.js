@@ -511,6 +511,8 @@ VIEWS.budgets = async view => {
   const missingInc = live.filter(c => c.kind === 'income' && !d.income.rows.some(r => r.category === c.name)).map(c => c.name);
   const planInputs = r => `<td class="num"><input type="number" step="1" style="width:90px" data-def="${esc(r.category)}" value="${r.defaultBudget ?? ''}" placeholder="—"></td>
     <td class="num"><input type="number" step="1" style="width:90px" data-ovr="${esc(r.category)}" value="${r.isOverride ? r.budget : ''}" placeholder="same"></td>`;
+  const plain = d.rows.filter(r => !r.fund), fundRows = d.rows.filter(r => r.fund);
+  const sum = (list, f) => list.reduce((s, r) => s + f(r), 0);
   const net = (n, label) => `<span class="${n >= 0 ? 'pos' : 'neg-strong'}">${n >= 0 ? `${label} ${money(n)}` : `Short ${money(-n)}`}</span>`;
   view.innerHTML = `
     <h1>Budget</h1>
@@ -535,18 +537,27 @@ VIEWS.budgets = async view => {
     </div>
     <div class="card table-scroll"><h2>Expenses</h2><table>
       <tr><th>Category</th><th class="num">Planned / month</th><th class="num">Just ${monthLabel(month)}</th><th class="num">Actual</th><th class="num">Diff.</th><th style="width:24%">Progress</th></tr>
-      ${d.rows.map(r => {
+      ${plain.map(r => {
         const pct = r.budget ? Math.min(100, (r.spent / r.budget) * 100) : 0, over = r.budget !== null && r.spent > r.budget;
         return `<tr><td><a href="#transactions?category=${encodeURIComponent(r.category)}" onclick="sessionStorage.txMonth='${month}'">${esc(r.category)}</a></td>${planInputs(r)}
           <td class="num">${money(r.spent)}</td>
           <td class="num">${r.remaining === null ? '<span class="muted">no budget</span>' : over ? `<span class="tag bad">▲ over ${money(-r.remaining)}</span>` : money(r.remaining)}</td>
           <td>${r.budget !== null ? `<div class="bar-track" title="${Math.round((r.spent / (r.budget || 1)) * 100)}% used"><div class="bar-fill ${over ? 'over' : ''}" style="width:${pct}%"></div></div>` : ''}</td></tr>`;
       }).join('') || '<tr><td colspan="6" class="muted">No budgets or spending this month.</td></tr>'}
+      ${fundRows.length ? `<tr><td>Set-aside funds <div class="small muted">details below</div></td><td class="num">${money(sum(fundRows, r => r.budget))}</td><td></td>
+        <td class="num">${money(sum(fundRows, r => r.fund.counted))}</td><td class="num">${money(sum(fundRows, r => r.remaining))}</td><td></td></tr>` : ''}
       <tr class="total"><td>Total</td><td class="num">${money(d.totalBudget)}</td><td></td><td class="num">${money(d.totalSpent)}</td><td class="num">${money(d.totalBudget - d.totalSpent)}</td><td></td></tr>
     </table>
     ${missingExp.length ? `<div class="row" style="margin-top:10px"><select id="nb-cat">${missingExp.map(c => `<option>${esc(c)}</option>`).join('')}</select>
       <input type="number" id="nb-amt" placeholder="Planned per month" style="width:150px"><button id="nb-add">Add to plan</button></div>` : ''}
-    <p class="muted small">“Planned / month” applies to every month. “Just ${monthLabel(month)}” overrides it for this month only (a 3-paycheck month, holiday spending, a yearly bill). Credit card charges count when you make them; the card payment itself is a transfer, so nothing is counted twice. Add, rename or archive categories in <a href="#settings">Settings</a>.</p></div>`;
+    <p class="muted small">“Planned / month” applies to every month. “Just ${monthLabel(month)}” overrides it for this month only (a 3-paycheck month, holiday spending, a yearly bill). Credit card charges count when you make them; the card payment itself is a transfer, so nothing is counted twice. Add, rename or archive categories in <a href="#settings">Settings</a>.</p></div>
+    ${fundRows.length ? `<div class="card table-scroll"><h2>Set-aside funds</h2><table>
+      <tr><th>Fund</th><th class="num">Planned / month</th><th class="num">Set aside</th><th class="num">Bills paid</th><th class="num">Carries forward</th></tr>
+      ${fundRows.map(r => `<tr><td><a href="#transactions?category=${encodeURIComponent(r.category)}" onclick="sessionStorage.txMonth='${month}'">${esc(r.fund.name)}</a></td>
+        <td class="num">${money(r.budget)}</td><td class="num">${money(r.fund.setAside)}</td>
+        <td class="num">${money(r.spent)}${r.spent > 0 ? `<div class="small muted">${r.fund.uncovered > 0 ? `${money(r.fund.uncovered)} not covered` : 'paid from the fund'}</div>` : ''}</td>
+        <td class="num">${r.fund.balance < 0 ? `<span class="tag bad">▲ short ${money(-r.fund.balance)}</span>` : money(r.fund.balance)}</td></tr>`).join('')}</table>
+      <p class="muted small">Your budget counts the money when you set it aside. When the bill arrives, the fund pays it, so that month doesn't go over. Change amounts in <a href="#cashflow">Cash &amp; bills</a>.</p></div>` : ''}`;
   const go = ym => { sessionStorage.budgetMonth = ym; route(); };
   $('#bm').onchange = e => go(e.target.value);
   $('#bm-prev').onclick = () => go(monthShift(month, -1));
@@ -565,9 +576,9 @@ const fmtDate = d => { const x = new Date(`${d}T00:00:00Z`); return `${['Sun', '
 function cashTiles(c) {
   return `<div class="grid">
     <div class="card stat"><div class="label">Spending cash</div><div class="value">${money(c.cash.total)}</div>
-      <div class="small muted">${c.cash.accounts.map(a => esc(a.name)).join(', ') || 'No checking accounts'}</div></div>
+      <div class="small muted">${c.cash.accounts.map(a => esc(a.name)).join(', ') || 'No checking accounts'}${c.cash.reserved ? `, minus ${money(c.cash.reserved)} in set-aside funds` : ''}</div></div>
     <div class="card stat"><div class="label">Owed on credit cards</div><div class="value">${money(c.cash.cardsOwed)}</div><div class="small muted">already spent, paid later</div></div>
-    <div class="card stat"><div class="label">Cash after cards</div><div class="value ${c.cash.afterCards < 0 ? 'neg-strong' : ''}">${money(c.cash.afterCards)}</div><div class="small muted">what's really yours today</div></div>
+    <div class="card stat"><div class="label">Cash after cards</div><div class="value ${c.cash.afterCards < 0 ? 'neg-strong' : ''}">${money(c.cash.afterCards)}</div><div class="small muted">${c.cash.fundsToMove ? `includes ${money(c.cash.fundsToMove)} to move from set-aside funds` : "what's really yours today"}</div></div>
     <div class="card stat"><div class="label">Safe to spend${c.nextIncome ? ` until ${fmtDate(c.nextIncome.date)}` : ''}</div><div class="value">${money(c.safeToSpendBeforeNextIncome)}</div>
       <div class="small muted">after bills and card payments due before the next paycheck</div></div>
   </div>`;
@@ -610,8 +621,8 @@ function lineChart(series, events) {
 const FREQ_LABEL = { weekly: 'Weekly', biweekly: 'Every 2 weeks', semimonthly: 'Twice a month', monthly: 'Monthly', quarterly: 'Quarterly', semiannual: 'Every 6 months', yearly: 'Yearly', irregular: 'Irregular (no fixed dates)' };
 
 VIEWS.cashflow = async view => {
-  const [c, rec, sugg, cal, accounts] = await Promise.all([api('GET', '/api/cashflow?days=60'), api('GET', '/api/recurring'), api('GET', '/api/recurring/suggestions'),
-    api('GET', `/api/calendar?from=${addDaysStr(today(), -10)}&to=${addDaysStr(today(), 45)}`), api('GET', '/api/accounts')]);
+  const [c, rec, sugg, cal, accounts, funds] = await Promise.all([api('GET', '/api/cashflow?days=60'), api('GET', '/api/recurring'), api('GET', '/api/recurring/suggestions'),
+    api('GET', `/api/calendar?from=${addDaysStr(today(), -10)}&to=${addDaysStr(today(), 45)}`), api('GET', '/api/accounts'), api('GET', '/api/funds')]);
   window.ACCOUNTS = accounts;
   const bills = rec.filter(r => r.direction === 'out'), incomes = rec.filter(r => r.direction === 'in');
   const recRow = r => `<tr style="${r.active ? '' : 'opacity:.5'}"><td><b>${esc(r.name)}</b>${r.autopay ? ' <span class="tag">autopay</span>' : ''}${r.category ? `<div class="small muted">${esc(r.category)}</div>` : ''}</td>
@@ -631,7 +642,7 @@ VIEWS.cashflow = async view => {
       <details><summary class="small">Every scheduled move (${c.events.length})</summary><table><tr><th>Date</th><th>What</th><th class="num">Amount</th><th class="num">Balance after</th></tr>
         ${c.events.map(e => `<tr><td class="nowrap">${fmtDate(e.date)}</td><td>${esc(e.label)}${e.late ? ' <span class="tag warn">late</span>' : ''}${e.estimate ? ' <span class="small muted">(estimate)</span>' : ''}</td>
           <td class="num ${e.amount > 0 ? 'pos' : ''}">${e.amount > 0 ? '+' : '−'}${money(Math.abs(e.amount))}</td><td class="num">${money(e.balanceAfter)}</td></tr>`).join('')}</table></details>
-      <p class="small muted">Starts from today's balances in your spending-cash accounts. Adds income on each source's paydays; subtracts bills paid from the bank and each card's payment on its due date. Card purchases don't move this line until the card is paid, but they already count in “Cash after cards”.</p>
+      <p class="small muted">Starts from today's balances in your spending-cash accounts. Adds income on each source's paydays; subtracts bills paid from the bank and each card's payment on its due date. Card purchases don't move this line until the card is paid, but they already count in “Cash after cards”. Set-aside funds move out as you save and come back when their bill is paid.</p>
     </div>
     <div class="grid">
       <div class="card"><h2>Coming up (next 45 days)</h2>${calendarList(cal.filter(r => r.date >= today() || r.status === 'late' || r.status === 'missed'))}</div>
@@ -648,6 +659,8 @@ VIEWS.cashflow = async view => {
         <p class="small muted">Statement amounts are estimated from your balance and transactions; check the card's app for the exact number.</p>
       </div>
     </div>
+    <div class="card"><div class="row" style="justify-content:space-between"><h2>Set-aside funds</h2><button class="primary" id="add-fund">+ Add fund</button></div>
+      ${funds.length ? `<div class="grid">${funds.map(fundCard).join('')}</div>` : '<p class="muted">For bills that come once or twice a year, like property tax or insurance. Save a little each month, and the app tracks the balance and pays the bill from it.</p>'}</div>
     <div class="card"><div class="row" style="justify-content:space-between"><h2>Bills</h2><button class="primary" id="add-bill">+ Add bill</button></div>
       ${recTable(bills, 'No bills yet. Add them, or use the suggestions below.')}</div>
     <div class="card"><div class="row" style="justify-content:space-between"><h2>Income sources</h2><button class="primary" id="add-income">+ Add income source</button></div>
@@ -658,11 +671,77 @@ VIEWS.cashflow = async view => {
         <td class="num">${money(g.amount)}</td><td><button data-sugg="${i}">Add…</button></td></tr>`).join('')}</table></div>` : ''}`;
 
   $('#add-bill').onclick = () => recurringModal({ direction: 'out' }, accounts);
+  $('#add-fund').onclick = () => fundModal({}, accounts);
+  const fundOf = b => funds.find(f => f.id === +b.closest('[data-fund]').dataset.fund);
+  const act = async (method, url, body) => { try { await api(method, url, body); route(); } catch (e) { fail(e); } };
+  $$('[data-fedit]').forEach(b => b.onclick = () => fundModal(fundOf(b), accounts));
+  $$('[data-fmoved]').forEach(b => b.onclick = () => act('POST', `/api/funds/${fundOf(b).id}/release`, {}));
+  $$('[data-fbill]').forEach(b => b.onclick = () => recurringModal({ direction: 'out', name: fundOf(b).name, category: fundOf(b).category }, accounts));
+  $$('[data-fsuggest]').forEach(b => b.onclick = () => act('PUT', `/api/funds/${fundOf(b).id}`, { monthly_amount: fundOf(b).suggestedMonthly }));
   $('#add-income').onclick = () => recurringModal({ direction: 'in' }, accounts);
   $$('[data-redit]').forEach(b => b.onclick = () => recurringModal(rec.find(r => r.id === +b.dataset.redit), accounts));
   $$('[data-sugg]').forEach(b => b.onclick = () => recurringModal({ ...sugg[+b.dataset.sugg], name: sugg[+b.dataset.sugg].name.replace(/\b\w/g, ch => ch.toUpperCase()).replace(/\B\w/g, ch => ch.toLowerCase()) }, accounts));
   $$('[data-cardedit]').forEach(b => b.onclick = () => editAccountModal(accounts.find(a => a.id === +b.dataset.cardedit)));
 };
+
+// ---------- Set-aside funds ----------
+function fundCard(f) {
+  const b = f.nextBill, pct = b && b.amount ? Math.max(0, Math.min(100, (f.available / b.amount) * 100)) : 0;
+  const day = d => `${MONTHS[+d.slice(5, 7) - 1]} ${+d.slice(8)}, ${d.slice(0, 4)}`;
+  const status = f.shortfall ? `<span class="tag warn">${money(f.shortfall.amount)} short by ${day(f.shortfall.date)}</span>` : b ? '<span class="tag good">on track</span>' : '';
+  return `<div class="cardrow" data-fund="${f.id}">
+    <div class="row" style="justify-content:space-between"><b>${esc(f.name)}</b><button data-fedit>Edit</button></div>
+    <div class="stat"><div class="value ${f.available < 0 ? 'neg-strong' : ''}">${money(f.available)}</div><div class="label">saved for ${b ? `${esc(b.name)}: ${money(b.amount)} on ${day(b.date)}` : 'later'} ${status}</div></div>
+    ${b ? `<div class="bar-track" style="margin:8px 0" title="${Math.round(pct)}% saved"><div class="bar-fill" style="width:${pct}%"></div></div>` : ''}
+    ${f.toMove > 0 ? `<div class="notice small">The bill is paid. Move <b>${money(f.toMove)}</b> out of the vault${f.returnsToCash ? ' to checking' : ''}. <button data-fmoved>I moved it</button></div>` : ''}
+    ${f.shortfall ? `<div class="row small"><span>Add ${money(f.topUp)} to the vault once (then update it under Edit)${f.suggestedMonthly ? `, or set aside ${money(f.suggestedMonthly, { whole: true })}/month.</span><button data-fsuggest>Use ${money(f.suggestedMonthly, { whole: true })}/month</button>` : '.</span>'}</div>` : ''}
+    ${!f.hasBill ? '<div class="notice small">Add the bill to see whether you\'re on track. <button data-fbill>Add the bill</button></div>' : ''}
+    <div class="small muted">${money(f.monthly_amount)} a month on day ${f.contribution_day} · vault should hold ${money(f.vault)}${f.account_name ? ` in ${esc(f.institution_name)} · ${esc(f.account_name)}` : ''}</div></div>`;
+}
+
+function fundModal(f, accounts) {
+  const isNew = !f.id;
+  const KIND = { opening: 'Starting amount', contribution: 'Monthly deposit', adjust: 'Correction', release: 'Moved out' };
+  const body = openModal(`
+    <h2>${isNew ? 'Add a set-aside fund' : `Edit ${esc(f.name)} fund`}</h2>
+    <div class="grid">
+      <label><span>Name</span><input id="ff-name" value="${esc(f.name || '')}" placeholder="e.g. Property Tax"></label>
+      ${isNew ? `<label><span>Spending category it pays for (a new name is created)</span><input id="ff-cat" list="ff-cats" placeholder="same as the name"><datalist id="ff-cats">${CATEGORIES.filter(c => c.kind === 'expense' && !c.archived).map(c => `<option>${esc(c.name)}</option>`).join('')}</datalist></label>` : ''}
+      <label><span>Set aside each month</span><input id="ff-amt" type="number" min="0" step="0.01" value="${f.monthly_amount ?? ''}"></label>
+      <label><span>On day of the month</span><input id="ff-day" type="number" min="1" max="31" value="${f.contribution_day || 1}"></label>
+      <label><span>Savings account that holds the vault</span><select id="ff-acct"><option value="">—</option>${accounts.filter(a => a.type === 'depository' && !a.hidden)
+        .map(a => `<option value="${a.id}" ${a.id === f.account_id ? 'selected' : ''}>${esc(a.institution_name)} · ${esc(a.name)}</option>`).join('')}</select></label>
+      ${isNew ? `<label><span>Amount in the vault</span><input id="ff-open" type="number" min="0" step="0.01" value="0"></label>
+        <label><span>As of the end of this day (if you paid the bill recently, use the day before)</span><input id="ff-date" type="date" max="${today()}" value="${today()}"></label>`
+      : `<label><span>What the vault actually holds (change it to correct the app)</span><input id="ff-vault" type="number" min="0" step="0.01" value="${f.vault}"></label>`}
+    </div>
+    <label class="row"><input type="checkbox" id="ff-from" ${f.from_cash === 0 ? '' : 'checked'}> The monthly amount comes out of checking (uncheck if it only moves within savings)</label>
+    <label class="row"><input type="checkbox" id="ff-to" ${f.to_cash === 0 ? '' : 'checked'}> After the bill is paid, the money goes back to checking to pay the card</label>
+    ${isNew ? '' : `<details><summary class="small">History (${f.entries.length})</summary><p class="small muted">Deposits are assumed to happen on schedule. If you skipped one, set it to 0.</p>
+      <table>${f.entries.map(e => `<tr><td class="nowrap">${esc(e.date)}</td><td>${KIND[e.kind]}${e.transaction_id ? ' <span class="tag">matched transfer</span>' : ''}</td>
+        <td class="num"><input type="number" step="0.01" style="width:110px" aria-label="${KIND[e.kind]} ${esc(e.date)}" data-entry="${e.id}" value="${e.amount}"></td></tr>`).join('')}</table></details>`}
+    <div class="row" style="justify-content:space-between;margin-top:12px">
+      <div>${isNew ? '' : '<button class="danger" id="ff-del">Delete</button>'}</div>
+      <div class="row"><button id="ff-cancel">Cancel</button><button class="primary" id="ff-save">Save</button></div></div>`);
+  $('#ff-cancel', body).onclick = closeModal;
+  $('#ff-save', body).onclick = async () => {
+    const data = { name: $('#ff-name', body).value.trim(), monthly_amount: $('#ff-amt', body).value, contribution_day: $('#ff-day', body).value,
+      account_id: $('#ff-acct', body).value, from_cash: $('#ff-from', body).checked, to_cash: $('#ff-to', body).checked };
+    try {
+      if (isNew) {
+        await api('POST', '/api/funds', { ...data, category: $('#ff-cat', body).value.trim() || data.name, opening_amount: $('#ff-open', body).value, opening_date: $('#ff-date', body).value });
+        CATEGORIES = await api('GET', '/api/categories');
+      } else {
+        await api('PUT', `/api/funds/${f.id}`, data);
+        for (const i of $$('[data-entry]', body)) if (i.value !== i.defaultValue) await api('PUT', `/api/funds/${f.id}/entries/${i.dataset.entry}`, { amount: i.value });
+        const v = $('#ff-vault', body);
+        if (v.value !== v.defaultValue) await api('POST', `/api/funds/${f.id}/balance`, { amount: v.value });
+      }
+      closeModal(); route();
+    } catch (e) { fail(e); }
+  };
+  if (!isNew) $('#ff-del', body).onclick = async () => { if (confirm(`Delete the ${f.name} fund and its history? The bill and transactions stay.`)) { await api('DELETE', `/api/funds/${f.id}`).catch(fail); closeModal(); route(); } };
+}
 
 function recurringModal(r, accounts) {
   const isNew = !r.id, isIn = r.direction === 'in';
@@ -683,7 +762,7 @@ function recurringModal(r, accounts) {
       <label><span>${isIn ? 'Match deposits whose description contains (optional; otherwise matched by category)' : 'Match payments whose description contains'}</span><input id="rf-pattern" value="${esc(r.match_pattern || '')}" placeholder="e.g. ${isIn ? 'PAYROLL' : 'SCE'}"></label>
       <label><span>Owner</span><input id="rf-owner" value="${esc(r.owner || '')}" list="owners2"><datalist id="owners2"><option>me</option><option>wife</option><option>joint</option></datalist></label>
     </div>
-    <div><span class="small muted">Happens in these months</span>
+    <div><span class="small muted">Happens in these months${isIn ? '' : ' (due dates not exactly 6 months apart, like April and December? Choose Monthly and check only those months)'}</span>
       <div class="row">${MONTHS.map((m, i) => `<label class="row small"><input type="checkbox" data-am="${i + 1}" ${months.has(i + 1) ? 'checked' : ''}>${m}</label>`).join('')}</div></div>
     ${!isIn ? `<label class="row"><input type="checkbox" id="rf-autopay" ${r.autopay ? 'checked' : ''}> Autopay</label>` : ''}
     ${!isNew ? `<label class="row"><input type="checkbox" id="rf-active" ${r.active ? 'checked' : ''}> Active</label>` : ''}
