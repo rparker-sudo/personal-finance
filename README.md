@@ -118,7 +118,7 @@ The net worth chart uses the balances the app records each day. For days before 
 **Set-aside funds** (Goals): for bills that come once or twice a year, such as property tax or insurance, that you save for monthly in a savings vault.
 1. **Set aside for a bill**: the monthly amount, the savings account, and what the vault holds now. If you've paid the bill but haven't moved the money yet, enter the vault's balance as of the day *before* you paid.
 2. **Add the bill** from the fund's card. If the due dates aren't exactly six months apart, choose *Monthly* and check only the due months. The fund shows whether you're on track and what would fix a shortfall.
-3. Each month's deposit is added on its day. Banks don't share vault balances, so the app assumes it happened; under **Edit** you can enter what the vault really holds or set a skipped deposit to 0.
+3. Each month's deposit is added on its day. If the vault is an account of its own, check **This account holds only this fund**: the app then uses its real balance, deposits and transfers, and tells you if a month's deposit doesn't show up within a week. Otherwise the app assumes it happened; under **Edit** you can enter what the vault really holds or set a skipped deposit to 0.
 4. When the bill is charged (in the fund's category), the fund pays for it: the budget doesn't go over, and "Cash after cards" doesn't drop. You're reminded to move the money out of the vault. A matching transfer out of savings marks that done, or press **I moved it**.
 
 In the budget, the month's cost is the amount you set aside, not the bill. The Dashboard, Cash flow and Reports still show the bill in the month it was charged.
