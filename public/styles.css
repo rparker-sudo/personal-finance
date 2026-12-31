@@ -104,7 +104,7 @@ dialog.drawer { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width: min
 
 /* Charts */
 .plot { width: 100%; }
-.chart { width: 100%; height: auto; display: block; overflow: visible; }
+.chart { width: 100%; height: auto; display: block; overflow: hidden; }
 .chart text { fill: var(--text-2); font-size: 11px; font-variant-numeric: tabular-nums; } .chart text.ink { fill: var(--text); font-size: 12px; }
 .chart .grid-line { stroke: var(--grid); } .chart .axis { stroke: var(--border-input); }
 .chart .bar { fill: var(--c1); } .chart .bar.summer { fill: var(--muted-bar); } .chart .bar.future { fill: none; stroke: var(--border-input); }
@@ -112,7 +112,7 @@ dialog.drawer { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width: min
 .chart [data-tip]:hover .bar { filter: brightness(1.12); }
 .chart .line { fill: none; stroke: var(--c1); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .chart .line.prev { stroke: var(--c0); } .chart .line.net { stroke: var(--text); }
-.chart .area { fill: var(--c1); opacity: .1; }
+.chart .area { fill: var(--c1); opacity: .1; pointer-events: none; }
 .chart .dot { fill: var(--c1); stroke: var(--surface); stroke-width: 2; } .chart .dot.net { fill: var(--text); } .chart .dot.prev { fill: var(--c0); }
 .chart .zero-line { stroke: var(--bad); }
 .chart .cross { stroke: var(--border-input); opacity: 0; } .chart .hit:hover .cross, .chart .hit:hover .hover-dot { opacity: 1; } .chart .hover-dot { opacity: 0; }

@@ -13,7 +13,13 @@ new MutationObserver(() => {
   document.querySelectorAll('.plot:not([data-on])').forEach(el => { el.dataset.on = 1; plotSize.observe(el); });
 }).observe(document.documentElement, { childList: true, subtree: true });
 
-const axisMoney = v => (Math.abs(v) >= 10000 ? `${v < 0 ? '−' : ''}$${+(Math.abs(v) / 1000).toFixed(1)}K` : money(v, { whole: true }).replace('-', '−'));
+const axisMoney = v => {
+  const a = Math.abs(v), sign = v < 0 ? '−' : '';
+  if (a >= 1e6) return `${sign}$${+(a / 1e6).toFixed(4)}M`;
+  return a >= 10000 ? `${sign}$${+(a / 1000).toFixed(2)}K` : money(v, { whole: true }).replace('-', '−');
+};
+/** Room on the left for the longest axis label. */
+const labelRoom = ts => Math.max(54, 14 + 6.5 * Math.max(...ts.map(v => axisMoney(v).length)));
 /** Round axis limits and a step that give about `n` gridlines and always include zero when asked. */
 function ticks(lo, hi, n = 4) {
   if (hi - lo < 4) hi = lo + 4; // whole-dollar steps, so labels never repeat
@@ -56,15 +62,16 @@ function barChart(points, { height = 220, label = 'Bar chart' } = {}) {
  */
 function lineTime({ n, lines, labels, tip, height = 220, label, zero = true, stepped = false, dots = [] }) {
   return plot(W => {
-    const H = height, padL = 54, padR = 10, padT = 10, padB = 24;
+    const H = height, padR = 10, padT = 10, padB = 24;
     const all = lines.flatMap(l => l.values), ts = ticks(zero ? Math.min(0, ...all) : Math.min(...all), Math.max(...all, zero ? 1 : -Infinity));
-    const lo = ts[0], hi = ts[ts.length - 1];
+    const lo = ts[0], hi = ts[ts.length - 1], padL = labelRoom(ts);
+    const base = lo < 0 && hi > 0 ? 0 : lo; // shade to $0 only when $0 is on the chart
     const x = i => padL + (i / Math.max(1, n - 1)) * (W - padL - padR), y = v => padT + (H - padT - padB) * (1 - (v - lo) / (hi - lo));
     let svg = svgOpen(W, H, label) + yAxis(ts, y, W, padL, padR);
     if (lo < 0 && hi > 0) svg += `<line class="${zero ? 'zero-line' : 'axis'}" x1="${padL}" x2="${W - padR}" y1="${y(0)}" y2="${y(0)}"/>`;
     for (const l of lines) {
       const d = l.values.map((v, i) => (i === 0 ? `M${x(0)},${y(v)}` : stepped ? `H${x(i)} V${y(v)}` : `L${x(i)},${y(v)}`)).join(' ');
-      if (l.area) svg += `<path class="area" d="${d} L${x(l.values.length - 1)},${y(Math.max(lo, 0))} L${x(0)},${y(Math.max(lo, 0))} Z"/>`;
+      if (l.area) svg += `<path class="area" d="${d} L${x(l.values.length - 1)},${y(base)} L${x(0)},${y(base)} Z"/>`;
       svg += `<path class="line ${l.cls || ''}" d="${d}"/>`;
       if (l.end !== false) svg += `<circle class="dot ${l.cls || ''}" cx="${x(l.values.length - 1)}" cy="${y(l.values[l.values.length - 1])}" r="4"/>`;
     }
