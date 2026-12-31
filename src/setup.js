@@ -19,6 +19,7 @@
 const fs = require('fs');
 const path = require('path');
 const { reapplyRules } = require('./categorize');
+const { todayStr } = require('./dates');
 
 // Plaid category codes -> your categories, chosen by keywords in your category names.
 const PFC_KEYWORDS = [
@@ -128,7 +129,7 @@ function applySetupFileIfPresent(db, dataDir, log = console.log) {
   if (!fs.existsSync(file)) return null;
   const setup = JSON.parse(fs.readFileSync(file, 'utf8'));
   const report = applySetup(db, setup);
-  fs.renameSync(file, path.join(dataDir, `budget-setup.applied-${new Date().toISOString().slice(0, 10)}.json`));
+  fs.renameSync(file, path.join(dataDir, `budget-setup.applied-${todayStr()}.json`));
   log(`Applied budget-setup.json: ${report.categories} categories, ${report.budgets} budgets, ${report.sources} income schedules, ` +
     `${report.rules} rules; archived ${report.archived.length} starter categories; ${report.recategorized} transactions recategorized.`);
   return report;

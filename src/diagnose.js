@@ -1,5 +1,6 @@
 'use strict';
 const { plaidTxToRow } = require('./ledger');
+const { todayStr } = require('./dates');
 
 /*
  * Read-only diagnosis for "a transaction is missing from account X".
@@ -66,7 +67,7 @@ const byDateDesc = (a, b) => (b.date || '').localeCompare(a.date || '') || Strin
  * @param client  Plaid client (or a mock); only itemGet / accountsGet / transactionsSync are called
  * @param query   account name / mask / local id
  */
-async function diagnoseAccount(db, client, query, { limit = 15, today = new Date().toISOString().slice(0, 10) } = {}) {
+async function diagnoseAccount(db, client, query, { limit = 15, today = todayStr() } = {}) {
   const matches = findAccounts(db, query);
   const report = { query, generated_at: new Date().toISOString(), accounts: [] };
   if (!matches.length) {

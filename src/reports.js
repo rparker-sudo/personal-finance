@@ -1,10 +1,10 @@
 'use strict';
 const { getSettings, paycheckCategories, inList } = require('./db');
 const { expectedPaydays, payMonths, addDays } = require('./paySchedule');
+const { todayStr, thisMonthStr } = require('./dates');
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const pad = n => String(n).padStart(2, '0');
-const todayStr = () => new Date().toISOString().slice(0, 10);
 const r2 = n => Math.round((n || 0) * 100) / 100;
 
 function monthAdd(ym, n) {
@@ -48,7 +48,7 @@ function overview(db) {
     else if (a.type === 'depository') cash += b;
     else other += b;
   }
-  const thisMonth = todayStr().slice(0, 7);
+  const thisMonth = thisMonthStr();
   const trend = monthlyTotals(db, monthAdd(thisMonth, -11), thisMonth);
   const topCategories = db.prepare(`SELECT t.category, -SUM(t.amount) spent ${LIVE} AND c.kind = 'expense'
     AND substr(t.date, 1, 7) = ? GROUP BY t.category HAVING spent > 0 ORDER BY spent DESC LIMIT 8`).all(thisMonth)
@@ -121,7 +121,7 @@ function incomeReport(db) {
   const settings = getSettings(db);
   const start = parseInt(settings.income_year_start_month || '7', 10);
   const pm = payMonths(settings);
-  const nowYm = todayStr().slice(0, 7);
+  const nowYm = thisMonthStr();
   const first = db.prepare(`SELECT MIN(substr(t.date, 1, 7)) m ${LIVE}`).get().m || nowYm;
   const firstYear = incomeYearOf(first, start), lastYear = incomeYearOf(nowYm, start);
   const nonPayMonthCount = 12 - pm.size;

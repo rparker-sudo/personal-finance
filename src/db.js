@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
+const { todayStr } = require('./dates');
 
 const DEFAULT_CATEGORIES = [
   // [name, kind]  kind: income | expense | transfer (transfers are excluded from spending and income)
@@ -233,7 +234,7 @@ function setSetting(db, key, value) {
 async function backupDb(db, dataDir, envName, keep = 14) {
   const dir = path.join(dataDir, 'backups');
   fs.mkdirSync(dir, { recursive: true });
-  const stamp = new Date().toISOString().slice(0, 10);
+  const stamp = todayStr();
   const dest = path.join(dir, `budget-${envName}-${stamp}.db`);
   await db.backup(dest);
   const mine = fs.readdirSync(dir).filter(f => f.startsWith(`budget-${envName}-`) && f.endsWith('.db')).sort();

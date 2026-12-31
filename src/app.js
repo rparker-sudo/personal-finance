@@ -9,6 +9,7 @@ const { reapplyRules, loadContext, categorize } = require('./categorize');
 const reports = require('./reports');
 const cashflow = require('./cashflow');
 const { insights } = require('./insights');
+const { todayStr, thisMonthStr } = require('./dates');
 
 const bankKey = s => String(s || '').trim().toLowerCase();
 const isDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
@@ -235,7 +236,7 @@ function createApp({ db, config, plaid }) {
   app.post('/api/rules/reapply', h(() => ({ changed: reapplyRules(db) })));
 
   // ---- Budgets ----
-  app.get('/api/budgets', h(req => reports.budgetReport(db, isMonth(req.query.month) ? req.query.month : new Date().toISOString().slice(0, 7))));
+  app.get('/api/budgets', h(req => reports.budgetReport(db, isMonth(req.query.month) ? req.query.month : thisMonthStr())));
   app.put('/api/budgets', h(req => {
     const { category, month = null, amount } = req.body || {};
     if (!category || (month !== null && !isMonth(month))) throw bad('category and optional YYYY-MM month required');
@@ -265,14 +266,14 @@ function createApp({ db, config, plaid }) {
     if (isNew) {
       if (!out.name) throw bad('Name is required');
       if (!out.anchor_date && out.frequency !== 'irregular') throw bad('Pick a date it happens (any one real due date or payday)');
-      if (!out.anchor_date) out.anchor_date = new Date().toISOString().slice(0, 10);
+      if (!out.anchor_date) out.anchor_date = todayStr();
     }
     return out;
   }
   app.get('/api/recurring', h(() => {
     const items = db.prepare(`SELECT r.*, a.name account_name, a.institution_name, a.type account_type FROM recurring r
       LEFT JOIN accounts a ON a.id = r.account_id ORDER BY r.active DESC, r.direction, r.name`).all();
-    const today = new Date().toISOString().slice(0, 10);
+    const today = todayStr();
     return items.map(i => {
       const recent = cashflow.scheduleWithStatus(db, i, cashflow.addDays(today, -40), cashflow.addDays(today, 400), today);
       return { ...i, next: recent.find(o => o.date >= today && o.status === 'upcoming') || null, last: [...recent].reverse().find(o => o.transaction) || null };
@@ -292,7 +293,7 @@ function createApp({ db, config, plaid }) {
   app.get('/api/recurring/suggestions', h(() => cashflow.suggestRecurring(db)));
   app.get('/api/cashflow', h(req => cashflow.projection(db, { days: Math.min(Math.max(parseInt(req.query.days || '60', 10) || 60, 7), 180) })));
   app.get('/api/calendar', h(req => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = todayStr();
     const from = isDate(req.query.from) ? req.query.from : cashflow.addDays(today, -7);
     const to = isDate(req.query.to) ? req.query.to : cashflow.addDays(today, 45);
     return cashflow.calendar(db, { from, to, today });

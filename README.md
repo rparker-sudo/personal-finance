@@ -145,6 +145,7 @@ src/categorize.js      rules + Plaid category mapping
 src/cashflow.js        bills/income schedules, card statements, cash projection
 src/insights.js        budget insights
 src/setup.js           one-time budget-setup.json import
+src/dates.js           today's date in the computer's time zone
 src/paySchedule.js     paydays on a 10-month schedule
 src/reports.js         overview, budgets, income, bonus tracker
 src/app.js             HTTP API

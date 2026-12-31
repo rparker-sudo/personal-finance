@@ -5,13 +5,13 @@
  */
 const { budgetReport, monthAdd } = require('./reports');
 const cashflow = require('./cashflow');
+const { todayStr } = require('./dates');
 
 const r2 = n => Math.round((n || 0) * 100) / 100;
 const fmtDay = d => new Date(d + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
 const money = n => `$${Math.round(Math.abs(n)).toLocaleString('en-US')}`;
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const mName = ym => MONTHS[+ym.slice(5) - 1];
-const todayStr = () => new Date().toISOString().slice(0, 10);
 const roundUp50 = n => Math.ceil(n / 50) * 50;
 
 function insights(db, { today = todayStr() } = {}) {

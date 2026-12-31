@@ -8,8 +8,6 @@ const money = (n, opts = {}) => n === null || n === undefined || n === '' ? '—
   : Number(n).toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: opts.whole ? 0 : 2 });
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const monthLabel = ym => `${MONTHS[+ym.slice(5) - 1]} ${ym.slice(2, 4)}`;
-const thisMonth = () => new Date().toISOString().slice(0, 7);
-const today = () => new Date().toISOString().slice(0, 10);
 
 let STATUS = null;
 let CATEGORIES = [];
@@ -149,7 +147,7 @@ VIEWS.overview = async view => {
       </div>
       <div class="card"><h2>Balances</h2>
         <table>${d.accounts.map(a => `<tr><td>${esc(a.institution_name)} · ${esc(a.name)}${a.mask ? ` ••${esc(a.mask)}` : ''}
-          ${a.is_churn ? '<span class="tag churn">churn</span>' : ''}<div class="muted small">${esc(a.type || '')}${a.source === 'csv' ? ' · CSV' : ''}${a.balance_updated_at ? ` · as of ${esc(a.balance_updated_at.slice(0, 10))}` : ''}</div></td>
+          ${a.is_churn ? '<span class="tag churn">churn</span>' : ''}<div class="muted small">${esc(a.type || '')}${a.source === 'csv' ? ' · CSV' : ''}${a.balance_updated_at ? ` · as of ${esc(localStamp(a.balance_updated_at).slice(0, 10))}` : ''}</div></td>
           <td class="num">${money(a.current_balance)}</td></tr>`).join('') || '<tr><td class="muted">No accounts yet. Start on the Accounts page.</td></tr>'}</table>
       </div>
     </div>`;
@@ -198,7 +196,7 @@ VIEWS.accounts = async view => {
     <div class="card"><h2>Plaid connections</h2>
       ${items.length ? `<table><tr><th>#</th><th>Bank</th><th>Status</th><th>Accounts</th><th>Last synced</th><th></th></tr>
       ${items.map(i => `<tr><td>${i.id}</td><td>${esc(i.institution_name)}</td><td>${statusTag(i.status)}${i.error ? `<div class="small muted">${esc(i.error)}</div>` : ''}</td>
-        <td>${i.account_count}</td><td>${esc(i.last_synced_at || '—')}</td>
+        <td>${i.account_count}</td><td>${esc(localStamp(i.last_synced_at) || '—')}</td>
         <td><div class="row">${['active', 'login_required'].includes(i.status) ? `
           <button data-sync="${i.id}">Sync</button>
           ${i.status === 'login_required' ? `<button class="primary" data-reconnect="${i.id}">Reconnect</button>` : ''}
@@ -893,7 +891,7 @@ VIEWS.settings = async view => {
       <p class="small muted">Roles: <b>Paycheck</b> sources feed the Income page and the bonus tracker's direct-deposit count. <b>Reimbursable spending</b> and <b>Reimbursement</b> are compared to show what you're still owed.</p>
     </div>
     <div class="card"><h2>Saved CSV mappings</h2>
-      ${profiles.length ? `<table>${profiles.map(p => `<tr><td>${esc(p.bank_key)}</td><td class="small muted">${esc(p.updated_at)}</td><td><button data-pdel="${esc(p.bank_key)}">Forget</button></td></tr>`).join('')}</table>` : '<p class="muted">None yet.</p>'}
+      ${profiles.length ? `<table>${profiles.map(p => `<tr><td>${esc(p.bank_key)}</td><td class="small muted">${esc(localStamp(p.updated_at))}</td><td><button data-pdel="${esc(p.bank_key)}">Forget</button></td></tr>`).join('')}</table>` : '<p class="muted">None yet.</p>'}
     </div>
     <div class="card"><h2>Data</h2>
       <p class="small muted">A backup is written to data/backups/ at startup and daily (14 kept).</p>

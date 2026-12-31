@@ -8,6 +8,7 @@
  */
 const { getSettings, paycheckCategories, inList } = require('./db');
 const { expectedPaydays } = require('./paySchedule');
+const { todayStr } = require('./dates');
 
 const pad = n => String(n).padStart(2, '0');
 const parse = s => new Date(`${s}T00:00:00Z`);
@@ -17,7 +18,6 @@ const daysBetween = (a, b) => Math.round((parse(b) - parse(a)) / 86400000);
 const lastDay = (y, m) => new Date(Date.UTC(y, m, 0)).getUTCDate(); // m: 1-12
 const onDay = (y, m, day) => `${y}-${pad(m)}-${pad(Math.min(day, lastDay(y, m)))}`;
 const r2 = n => Math.round((n || 0) * 100) / 100;
-const todayStr = () => new Date().toISOString().slice(0, 10);
 
 const MONTH_STEP = { monthly: 1, quarterly: 3, semiannual: 6, yearly: 12 };
 const DAY_STEP = { weekly: 7, biweekly: 14 };
