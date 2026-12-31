@@ -33,6 +33,8 @@ With `PLAID_ENV=sandbox`:
 - Try the duplicate guard: link the same Sandbox bank twice. The second attempt is detected and discarded.
 - Sandbox has its own slot counter, so experimenting there never touches Production slots.
 
+To look around without touching your own data, run `npm run demo` and open <http://localhost:3001>. It fills a temporary database with made-up accounts and never opens `data/` or contacts Plaid.
+
 Run the automated tests (they use a mocked Plaid client, so no keys or network are needed):
 
 ```bash
@@ -43,7 +45,7 @@ npm test
 
 1. Stop the app (Ctrl+C).
 2. In `.env`, set `PLAID_ENV=production` and fill in `PLAID_SECRET_PRODUCTION`.
-3. `npm start`. The header badge turns red: **PRODUCTION (Trial): real data**.
+3. `npm start`. The badge at the bottom of the sidebar turns red: **PRODUCTION (Trial): real data**.
 
 Before linking, check **Plaid Dashboard → Usage/Billing** to see how many Production Items already exist, for example from testing in Plaid's Quickstart. Enter that number in **Settings → Plaid slots → "used outside this app"** so the counter is accurate. Plaid has no API that reports Trial usage, so the app counts locally and errs on the side of caution.
 
@@ -70,14 +72,29 @@ It never calls `/accounts/balance/get` (real-time Balance) or `/transactions/ref
 
 ## Using it
 
-**Accounts**: link long-term banks, Sync, Reconnect, or Disconnect (with a warning that the slot isn't returned). Add churn accounts with **+ Add CSV account**. **Import CSV** works on any account:
+The sidebar holds every page. On a phone-sized window it opens from the menu button. The button at the bottom switches between light and dark, and the one beside the title shrinks the sidebar to icons.
+
+**Dashboard**: net worth, spending against last month, budget, cash until payday, latest transactions, what's coming up, goals and insights. **Customize** hides and reorders them.
+
+**Accounts**: link long-term banks, Sync, Reconnect, or Disconnect (with a warning that the slot isn't returned). Add churn accounts with **Add CSV account**. **Import CSV** works on any account:
 - The column mapping (date, description, single amount or debit/credit, sign convention, date format, optional running balance) is **remembered per bank**, so next month's import from the same bank, or your wife's account there, maps itself.
 - Summary lines that some banks put above the header are skipped automatically.
 - Re-importing an overlapping date range is safe: already-imported rows are skipped. Two identical rows on the same day (two $5 coffees) are both kept.
 
+The net worth chart uses the balances the app records each day. For days before it started recording, it works backwards from your transactions, and accounts without transactions are held flat.
+
 **Dedupe across Plaid and CSV**: if a CSV row and a Plaid transaction in the same account have the same amount within ±3 days, Plaid's copy is kept and the CSV row is hidden (Transactions → "Show hidden duplicates" → "Not a duplicate" to undo).
 
-**Transactions**: change a category from the dropdown, and optionally create a "description contains…" rule in the same step. Hand-set categories (✎) are never overwritten by rules; ↺ hands one back to the rules.
+**Transactions**: change a category from the dropdown, and optionally create a "description contains…" rule in the same step. Hand-set categories are never overwritten by rules. Choose a transaction's name to open its details:
+- **Split** it across categories. The parts always add up to the original, and stay in place if the bank later posts or corrects it.
+- **Tags** and notes. Reports can be filtered by tag, for example everything from one trip.
+- **Reviewed**: new transactions count in the sidebar badge until you mark them. **Needs review** lists them.
+- **Count in budgets and reports**: turn off to leave one out without deleting it.
+- **Let rules decide** hands a category you set by hand back to the rules.
+
+**Select** changes many at once. Filters are kept in the address, so you can bookmark a view.
+
+**Cash flow**: income, spending and net by month, quarter or year. Choose a period to see where its money went, as a flow diagram or by category, group or merchant. **Reports** does the same for any dates, account or tag, compared with the period before.
 
 **Rules**: first match wins (priority, then longest pattern). A rule can apply only to money going out, only to money coming in, or both, so a refund doesn't land in a spending category. With no matching rule, Plaid's category is mapped to one of your categories; anything left is Uncategorized.
 
@@ -87,29 +104,36 @@ It never calls `/accounts/balance/get` (real-time Balance) or `/transactions/ref
 
 *Transfer* and *Credit Card Payment* (and any category you set to Transfer, such as Savings) are never counted as spending or income. Moving money between accounts or paying a card therefore isn't double-counted. Bonuses go in **Bank Bonus**, which is kept separate from salary.
 
-**Budget**: laid out like a monthly budget sheet.
+**Budget**: two styles, and you can switch at any time.
+- **By category**: a budget for each category, in groups like Home, Bills and Food.
+- **Flex**: fixed and non-monthly costs are planned by category, and one number covers everything flexible.
+- **Rollover** (choose a category's name): what's left, or overspent, carries into the next month. Changing the every-month amount also changes what earlier months carried.
+- **Fill in from my averages** suggests amounts for categories without a budget.
 - **Income** table: planned, received and difference per source, plus what each source's schedule expects that month. A biweekly source shows its 3-payday months.
-- **Expenses** table: planned, actual and difference per category.
 - Planned and actual net for the month.
-- "Planned / month" applies every month. "Just this month" overrides one month only, for example a 3-paycheck month, a holiday or a yearly bill. $0 means nothing is planned that month.
+- Amounts apply every month. Choose a category's name to override one month only, for example a 3-paycheck month, a holiday or a yearly bill. $0 means nothing is planned that month.
 
-**Cash & bills**:
+**Recurring**: bills and income for the month as a calendar or list, marked paid, late, missed or a different amount. **Manage** is where you set them up.
+
+**Set-aside funds** (Goals): for bills that come once or twice a year, such as property tax or insurance, that you save for monthly in a savings vault.
+1. **Set aside for a bill**: the monthly amount, the savings account, and what the vault holds now. If you've paid the bill but haven't moved the money yet, enter the vault's balance as of the day *before* you paid.
+2. **Add the bill** from the fund's card. If the due dates aren't exactly six months apart, choose *Monthly* and check only the due months. The fund shows whether you're on track and what would fix a shortfall.
+3. Each month's deposit is added on its day. Banks don't share vault balances, so the app assumes it happened; under **Edit** you can enter what the vault really holds or set a skipped deposit to 0.
+4. When the bill is charged (in the fund's category), the fund pays for it: the budget doesn't go over, and "Cash after cards" doesn't drop. You're reminded to move the money out of the vault. A matching transfer out of savings marks that done, or press **I moved it**.
+
+In the budget, the month's cost is the amount you set aside, not the bill. The Dashboard, Cash flow and Reports still show the bill in the month it was charged.
+
+**Goals**: save toward a target, or plan when a card or loan is paid off and what the interest will cost. Adding to a goal only keeps track; it doesn't move money. You're warned if goals count more than an account holds.
+
+**Forecast**:
 - **Spending cash** is your checking balance (savings and churn accounts are left out; change this per account).
 - **Owed on credit cards** counts card purchases the moment you make them. **Cash after cards** is what's really yours today.
 - **Safe to spend** is what's left before the next paycheck after bills and card payments due before then.
 - A 60-day projection adds each income source on its paydays, subtracts bills on their due dates, and subtracts each card's payment on its due date.
 - **Credit cards**: on each card, choose *Set days* and enter its statement closing day, its payment due day, and the account it's paid from. The app estimates the statement balance and amount due from your balance and transactions; charges after the closing date roll into the next due date.
-- **Bills** and **Income sources**: weekly, every 2 weeks, twice a month, monthly, quarterly, every 6 months, yearly, or irregular. You can also limit them to certain months. Each payment is matched by description or category and marked paid, late or missed. "Found in your transactions" suggests repeating charges and deposits you haven't set up yet.
+- **Bills** and **Income sources** (Recurring → Manage): weekly, every 2 weeks, twice a month, monthly, quarterly, every 6 months, yearly, or irregular. You can also limit them to certain months. Each payment is matched by description or category and marked paid, late or missed. "Found in your transactions" suggests repeating charges and deposits you haven't set up yet.
 
-**Set-aside funds** (Cash & bills): for bills that come once or twice a year, such as property tax or insurance, that you save for monthly in a savings vault.
-1. **+ Add fund**: the monthly amount, the savings account, and what the vault holds now. If you've paid the bill but haven't moved the money yet, enter the vault's balance as of the day *before* you paid.
-2. **Add the bill** from the fund's card. If the due dates aren't exactly six months apart, choose *Monthly* and check only the due months. The fund shows whether you're on track and what would fix a shortfall.
-3. Each month's deposit is added on its day. Banks don't share vault balances, so the app assumes it happened; under **Edit** you can enter what the vault really holds or set a skipped deposit to 0.
-4. When the bill is charged (in the fund's category), the fund pays for it: the budget doesn't go over, and "Cash after cards" doesn't drop. You're reminded to move the money out of the vault. A matching transfer out of savings marks that done, or press **I moved it**.
-
-In the budget, the month's cost is the amount you set aside, not the bill. The spending charts on Overview still show the bill in the month it was charged.
-
-**Insights** (Overview and Budget):
+**Insights** (Dashboard and Budget):
 - categories over budget or on pace to go over, and budgets that are always over or always under
 - spending with no budget
 - last month's net, and reimbursements still owed
@@ -132,6 +156,7 @@ In the budget, the month's cost is the amount you set aside, not the bill. The s
 
 - `data/budget-<env>.db`: everything, including Plaid access tokens. They're stored unencrypted, so keep full-disk encryption (FileVault or BitLocker) turned on.
 - `data/backups/`: daily copies. To restore, stop the app and copy a backup over the database file.
+- `data/backups/before-redesign-*.db`: a copy made once, just before the 2026 redesign upgraded your database. It's never deleted automatically.
 - **Settings → Export transactions** downloads a CSV of all transactions.
 
 ## Security notes
@@ -154,11 +179,17 @@ src/categorize.js      rules + Plaid category mapping
 src/cashflow.js        bills/income schedules, card statements, cash projection
 src/funds.js           set-aside funds for occasional bills
 src/insights.js        budget insights
+src/analytics.js       net worth, cash flow, reports, spending pace
+src/groups.js          category groups and flex budget types
+src/goals.js           goals and debt payoff
 src/setup.js           one-time budget-setup.json import
 src/paySchedule.js     paydays on a 10-month schedule
 src/reports.js         overview, budgets, income, bonus tracker
 src/app.js             HTTP API
-public/                the UI (plain HTML/CSS/JS, no build step)
+public/                the UI (plain HTML/CSS/JS, no build step): views/ has one file per page,
+                       tokens.css the colours and sizes, charts.js the charts
+scripts/demo.js        made-up data for npm run demo
+replica/               design notes and feature comparison behind the 2026 redesign
 test/                  tests with a mocked Plaid client
 ```
 

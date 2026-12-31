@@ -240,7 +240,7 @@ class PlaidService {
           for (const k of Object.keys(c)) totals[k] += c[k];
         }
         const local = this.db.prepare(`SELECT t.id, t.plaid_transaction_id, t.pending FROM transactions t JOIN accounts a ON a.id = t.account_id
-                                       WHERE a.item_id = ? AND t.source = 'plaid'`).all(item.id);
+                                       WHERE a.item_id = ? AND t.source = 'plaid' AND t.split_parent_id IS NULL`).all(item.id);
         for (const t of local) {
           if (seen.has(t.plaid_transaction_id)) continue;
           if (t.pending) {

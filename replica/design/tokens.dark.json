@@ -1,0 +1,98 @@
+{
+  "color": {
+    "bg": "#101214",
+    "surface": "#191919",
+    "surface-2": "#24272b",
+    "border": "#303338",
+    "border-input": "#767d87",
+    "text": "#efefef",
+    "text-2": "#a3a9b2",
+    "accent": "#6aabf1",
+    "accent-text": "#0b0b0b",
+    "accent-soft": "#1b2c42",
+    "good": "#53c556",
+    "good-bg": "#14301a",
+    "warn-text": "#f5d37a",
+    "warn-bg": "#3a2f10",
+    "bad": "#ff8a8a",
+    "bad-bg": "#3a1a1a",
+    "c1": "#338ced",
+    "c2": "#e76624",
+    "c3": "#00a888",
+    "c4": "#d28e05",
+    "c5": "#e24d8b",
+    "c6": "#0aac23",
+    "c7": "#9887ef",
+    "c8": "#eb6263",
+    "c0": "#7b828c",
+    "grid": "#303030",
+    "muted-bar": "#3a3e44"
+  },
+  "pairs": [
+    [
+      "text",
+      "bg"
+    ],
+    [
+      "text",
+      "surface"
+    ],
+    [
+      "text",
+      "surface-2"
+    ],
+    [
+      "text-2",
+      "bg"
+    ],
+    [
+      "text-2",
+      "surface"
+    ],
+    [
+      "text-2",
+      "surface-2"
+    ],
+    [
+      "accent-text",
+      "accent"
+    ],
+    [
+      "accent",
+      "surface"
+    ],
+    [
+      "accent",
+      "bg"
+    ],
+    [
+      "accent",
+      "accent-soft"
+    ],
+    [
+      "good",
+      "surface"
+    ],
+    [
+      "good",
+      "good-bg"
+    ],
+    [
+      "warn-text",
+      "warn-bg"
+    ],
+    [
+      "bad",
+      "surface"
+    ],
+    [
+      "bad",
+      "bad-bg"
+    ],
+    [
+      "border-input",
+      "surface",
+      "ui"
+    ]
+  ]
+}

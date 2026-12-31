@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "test": "node --test",
+    "demo": "node scripts/demo.js",
     "diagnose": "node scripts/diagnose-account.js"
   },
   "license": "UNLICENSED",

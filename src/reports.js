@@ -1,5 +1,6 @@
 'use strict';
-const { getSettings, paycheckCategories, inList } = require('./db');
+const { getSettings, paycheckCategories, inList, liveTx, reportTx } = require('./db');
+const { groupOf, bucketOf } = require('./groups');
 const { expectedPaydays, payMonths, addDays } = require('./paySchedule');
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -16,7 +17,7 @@ function monthAdd(ym, n) {
 }
 
 // Live (non-duplicate) transactions joined with their category kind.
-const LIVE = `FROM transactions t JOIN categories c ON c.name = t.category WHERE t.duplicate_of IS NULL`;
+const LIVE = `FROM transactions t JOIN categories c ON c.name = t.category WHERE ${reportTx('t')}`;
 
 /** Per month: spending (expense categories, refunds net out), income by kind. */
 function monthlyTotals(db, fromMonth, toMonth) {
@@ -53,7 +54,7 @@ function overview(db) {
   const topCategories = db.prepare(`SELECT t.category, -SUM(t.amount) spent ${LIVE} AND c.kind = 'expense'
     AND substr(t.date, 1, 7) = ? GROUP BY t.category HAVING spent > 0 ORDER BY spent DESC LIMIT 8`).all(thisMonth)
     .map(r => ({ ...r, spent: r2(r.spent) }));
-  const uncategorized = db.prepare(`SELECT COUNT(*) n FROM transactions WHERE duplicate_of IS NULL AND category = 'Uncategorized'`).get().n;
+  const uncategorized = db.prepare(`SELECT COUNT(*) n FROM transactions WHERE ${reportTx()} AND category = 'Uncategorized'`).get().n;
   const needsLogin = db.prepare(`SELECT id, institution_name FROM items WHERE status = 'login_required'`).all();
   const complete = trend.slice(0, -1); // the last 11 full months
   const avgSpending = complete.length ? r2(complete.reduce((s, m) => s + m.spending, 0) / complete.length) : 0;
@@ -63,11 +64,56 @@ function overview(db) {
   };
 }
 
+/** What a category carries into `month`: unspent (or overspent) budget from every month since rollover was turned on. */
+function rolloverInto(db, cat, month) {
+  if (!cat.rollover_from || cat.rollover_from >= month) return 0;
+  const plan = db.prepare('SELECT month, amount FROM budgets WHERE category = ?').all(cat.name);
+  const def = plan.find(b => b.month === null)?.amount || 0;
+  let carry = 0;
+  for (let m = cat.rollover_from; m < month; m = monthAdd(m, 1)) carry += plan.find(b => b.month === m)?.amount ?? def;
+  const total = db.prepare(`SELECT IFNULL(SUM(t.amount), 0) s ${LIVE} AND t.category = ?
+    AND substr(t.date, 1, 7) >= ? AND substr(t.date, 1, 7) < ?`).get(cat.name, cat.rollover_from, month).s;
+  return r2(carry + total);
+}
+
+/** Planned vs actual for the three flex-budget buckets. The flexible bucket can have one number of its own. */
+function buckets(db, rows) {
+  const custom = getSettings(db).flex_budget;
+  const out = {};
+  for (const key of ['fixed', 'nonmonthly', 'flex']) {
+    const list = rows.filter(r => r.bucket === key);
+    // Rollovers change what's left in Fixed and Non-monthly; the flexible number stands on its own.
+    const rollover = key === 'flex' ? 0 : r2(list.reduce((s, r) => s + r.rollover, 0));
+    const sum = r2(list.reduce((s, r) => s + (r.budget || 0), 0));
+    const isCustom = key === 'flex' && custom !== undefined && custom !== '';
+    const budget = isCustom ? Number(custom) : sum;
+    const spent = r2(list.reduce((s, r) => s + r.spent, 0));
+    out[key] = { budget, categorySum: sum, isCustom, rollover, spent, remaining: r2(budget + rollover - spent) };
+  }
+  return out;
+}
+
+/** Average monthly spending over the last six full months, for categories that have no budget yet. */
+function budgetSuggestions(db, today = todayStr()) {
+  const month = today.slice(0, 7), from = monthAdd(month, -6);
+  const first = db.prepare(`SELECT MIN(substr(t.date, 1, 7)) m ${LIVE}`).get().m;
+  if (!first || first >= month) return { months: 0, rows: [] };
+  const start = first > from ? first : from;
+  let months = 0;
+  for (let m = start; m < month; m = monthAdd(m, 1)) months++;
+  const rows = db.prepare(`SELECT t.category, -SUM(t.amount) total ${LIVE} AND c.kind = 'expense' AND c.archived = 0 AND t.category != 'Uncategorized'
+    AND substr(t.date, 1, 7) >= ? AND substr(t.date, 1, 7) < ?
+    AND NOT EXISTS (SELECT 1 FROM budgets b WHERE b.category = t.category AND b.month IS NULL)
+    AND t.category NOT IN (SELECT category FROM funds)
+    GROUP BY t.category HAVING total > 0 ORDER BY total DESC`).all(start, month);
+  return { months, rows: rows.map(r => ({ category: r.category, average: r2(r.total / months), amount: Math.max(5, Math.ceil(r.total / months / 5) * 5) })) };
+}
+
 function budgetReport(db, month, { today = todayStr() } = {}) {
   const funds = require('./funds').fundsForMonth(db, month, today);
   // Archived categories only show up when they still have activity that month.
-  const cats = db.prepare(`SELECT name, kind, role FROM categories WHERE kind IN ('expense', 'income')
-    AND (archived = 0 OR name IN (SELECT category FROM transactions WHERE substr(date, 1, 7) = ? AND duplicate_of IS NULL))
+  const cats = db.prepare(`SELECT name, kind, role, grp, bucket, rollover_from FROM categories WHERE kind IN ('expense', 'income')
+    AND (archived = 0 OR name IN (SELECT category FROM transactions WHERE substr(date, 1, 7) = ? AND ${reportTx()}))
     ORDER BY sort, name`).all(month);
   const budgets = db.prepare('SELECT category, month, amount FROM budgets WHERE month IS NULL OR month = ?').all(month);
   const actual = Object.fromEntries(db.prepare(`SELECT t.category, SUM(t.amount) total ${LIVE}
@@ -80,11 +126,15 @@ function budgetReport(db, month, { today = todayStr() } = {}) {
   const rows = cats.filter(c => c.kind === 'expense').map(c => {
     const p = planFor(c.name);
     const spent = r2(-(actual[c.name] || 0));
-    // A set-aside fund: the plan is the monthly deposit, and what's left carries forward.
+    // A set-aside fund: the plan is the monthly deposit, and what's left in the fund carries forward like a rollover.
     const fund = funds[c.name];
-    if (fund) return { category: c.name, role: c.role, budget: fund.planned, defaultBudget: null, isOverride: false, spent, remaining: r2(fund.planned - fund.counted), fund };
-    return { category: c.name, role: c.role, ...p, spent, remaining: p.budget === null ? null : r2(p.budget - spent) };
-  }).filter(r => r.budget !== null || r.spent !== 0);
+    if (fund) return { category: c.name, role: c.role, group: groupOf(c), bucket: bucketOf(c), budget: fund.planned, defaultBudget: null, isOverride: false, spent,
+      rolloverOn: false, rollover: r2(fund.balance + spent - fund.planned), available: r2(fund.balance + spent), remaining: fund.balance, fund };
+    const rollover = rolloverInto(db, c, month);
+    const available = p.budget === null && !rollover ? null : r2((p.budget || 0) + rollover);
+    return { category: c.name, role: c.role, group: groupOf(c), bucket: bucketOf(c), ...p, spent,
+      rolloverOn: Boolean(c.rollover_from), rollover, available, remaining: available === null ? null : r2(available - spent) };
+  }).filter(r => r.budget !== null || r.spent !== 0 || r.rollover !== 0);
 
   // Income by source: planned, received, and what the source's schedule expects this month.
   const { occurrences } = require('./cashflow');
@@ -101,6 +151,7 @@ function budgetReport(db, month, { today = todayStr() } = {}) {
   }).filter(r => r.budget !== null || r.received !== 0 || r.paydays);
 
   const totalBudget = r2(rows.reduce((s, r) => s + (r.budget || 0), 0));
+  // Money set aside counts in its month; the bill it later pays doesn't count again.
   const totalSpent = r2(rows.reduce((s, r) => s + (r.fund ? r.fund.counted : r.spent), 0));
   const unbudgetedSpent = r2(rows.filter(r => r.budget === null).reduce((s, r) => s + r.spent, 0));
   const income = {
@@ -108,7 +159,7 @@ function budgetReport(db, month, { today = todayStr() } = {}) {
     totalPlanned: r2(incomeRows.reduce((s, r) => s + (r.budget || 0), 0)),
     totalActual: r2(incomeRows.reduce((s, r) => s + r.received, 0)),
   };
-  return { month, rows, totalBudget, totalSpent, unbudgetedSpent, income,
+  return { month, rows, buckets: buckets(db, rows), totalBudget, totalSpent, unbudgetedSpent, income,
     plannedNet: r2(income.totalPlanned - totalBudget), actualNet: r2(income.totalActual - totalSpent) };
 }
 
@@ -201,7 +252,7 @@ function bonusInsights(db, b, settings, today = todayStr()) {
   if (b.account_id) {
     const since = b.opened_date || '0000-00-00';
     const r = db.prepare(`SELECT COUNT(*) n, IFNULL(SUM(amount), 0) total FROM transactions
-      WHERE account_id = ? AND duplicate_of IS NULL AND amount > 0 AND category IN ${inList(paycheckCategories(db))} AND date >= ?`).get(b.account_id, since);
+      WHERE account_id = ? AND ${liveTx()} AND amount > 0 AND category IN ${inList(paycheckCategories(db))} AND date >= ?`).get(b.account_id, since);
     out.ddSeen = { count: r.n, total: r2(r.total) };
   }
   const minOpen = b.opened_date && b.min_open_days ? addDays(b.opened_date, b.min_open_days) : null;
@@ -239,4 +290,4 @@ function bonusList(db) {
   return { bonuses: list, postedByYear: byYear, pendingTotal: pending, statuses: BONUS_STATUSES };
 }
 
-module.exports = { overview, budgetReport, incomeReport, bonusList, bonusInsights, monthlyTotals, monthAdd, BONUS_STATUSES };
+module.exports = { LIVE, budgetSuggestions, overview, budgetReport, incomeReport, bonusList, bonusInsights, monthlyTotals, monthAdd, BONUS_STATUSES };

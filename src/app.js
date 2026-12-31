@@ -1,7 +1,7 @@
 'use strict';
 const path = require('path');
 const express = require('express');
-const { getSettings, setSetting, backupDb } = require('./db');
+const { getSettings, setSetting, backupDb, liveTx } = require('./db');
 const { slotStatus, precheckInstitutionName } = require('./slots');
 const csv = require('./csv');
 const { importCsvTransactions } = require('./ledger');
@@ -10,6 +10,9 @@ const reports = require('./reports');
 const cashflow = require('./cashflow');
 const funds = require('./funds');
 const { insights } = require('./insights');
+const analytics = require('./analytics');
+const { goalList } = require('./goals');
+const { GROUPS, BUCKETS, groupOf, bucketOf } = require('./groups');
 
 const bankKey = s => String(s || '').trim().toLowerCase();
 const isDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
@@ -42,7 +45,7 @@ function createApp({ db, config, plaid }) {
     env: config.plaidEnv, plaidConfigured: config.plaidConfigured, slots: slotStatus(db, config), settings: getSettings(db),
   })));
   app.put('/api/settings', h(req => {
-    const allowed = ['pay_months', 'income_year_start_month', 'pay_frequency', 'pay_day', 'slots_used_elsewhere'];
+    const allowed = ['pay_months', 'income_year_start_month', 'pay_frequency', 'pay_day', 'slots_used_elsewhere', 'budget_mode', 'flex_budget', 'dashboard'];
     for (const [k, v] of Object.entries(req.body || {})) if (allowed.includes(k)) setSetting(db, k, v);
     return getSettings(db);
   }));
@@ -65,7 +68,7 @@ function createApp({ db, config, plaid }) {
 
   // ---- Accounts ----
   app.get('/api/accounts', h(() => db.prepare(`SELECT a.*, i.status item_status,
-      (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id AND t.duplicate_of IS NULL) tx_count,
+      (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id AND t.duplicate_of IS NULL AND t.split_parent_id IS NULL) tx_count,
       (SELECT MAX(date) FROM transactions t WHERE t.account_id = a.id) last_tx_date,
       (SELECT 1 FROM csv_profiles p WHERE p.bank_key = lower(trim(a.institution_name))) has_csv_profile
     FROM accounts a LEFT JOIN items i ON i.id = a.item_id ORDER BY a.source DESC, a.is_churn, a.institution_name, a.name`).all()));
@@ -148,42 +151,137 @@ function createApp({ db, config, plaid }) {
   app.delete('/api/csv/profiles/:key', h(req => { db.prepare('DELETE FROM csv_profiles WHERE bank_key = ?').run(req.params.key); }));
 
   // ---- Transactions ----
+  const TX_SELECT = `SELECT t.*, a.name account_name, a.institution_name, a.mask FROM transactions t JOIN accounts a ON a.id = t.account_id`;
+  const tagsOf = db.prepare('SELECT g.id, g.name FROM transaction_tags x JOIN tags g ON g.id = x.tag_id WHERE x.transaction_id = ? ORDER BY g.name');
+  const withTags = t => ({ ...t, tags: tagsOf.all(t.id) });
+  const categoryExists = c => Boolean(db.prepare('SELECT 1 FROM categories WHERE name = ?').get(c));
+
+  function txFilter(q) {
+    const where = [q.showDuplicates === '1' ? 't.is_split = 0' : liveTx('t')], args = [];
+    const add = (sql, ...a) => { where.push(sql); args.push(...a); };
+    if (q.accountId) add('t.account_id = ?', +q.accountId);
+    if (q.category) add('t.category = ?', q.category);
+    if (q.group) {
+      const names = db.prepare('SELECT * FROM categories').all().filter(c => groupOf(c) === q.group).map(c => c.name);
+      add(`t.category IN (${names.map(() => '?').join(',') || "''"})`, ...names);
+    }
+    if (isMonth(q.month)) add('substr(t.date, 1, 7) = ?', q.month);
+    if (isDate(q.from)) add('t.date >= ?', q.from);
+    if (isDate(q.to)) add('t.date <= ?', q.to);
+    if (q.tagId) add('EXISTS (SELECT 1 FROM transaction_tags x WHERE x.transaction_id = t.id AND x.tag_id = ?)', +q.tagId);
+    if (q.review === '1') add('t.reviewed = 0');
+    if (q.direction === 'in') add('t.amount > 0');
+    if (q.direction === 'out') add('t.amount < 0');
+    if (q.min) add('abs(t.amount) >= ?', Number(q.min) || 0);
+    if (q.max) add('abs(t.amount) <= ?', Number(q.max) || 0);
+    if (q.search) { const s = `%${q.search}%`; add('(t.description LIKE ? OR t.merchant LIKE ? OR t.notes LIKE ?)', s, s, s); }
+    return { where: where.join(' AND '), args };
+  }
   app.get('/api/transactions', h(req => {
-    const q = req.query, where = [], args = [];
-    if (q.showDuplicates !== '1') where.push('t.duplicate_of IS NULL');
-    if (q.accountId) { where.push('t.account_id = ?'); args.push(+q.accountId); }
-    if (q.category) { where.push('t.category = ?'); args.push(q.category); }
-    if (isMonth(q.month)) { where.push('substr(t.date, 1, 7) = ?'); args.push(q.month); }
-    if (q.search) { where.push('(t.description LIKE ? OR t.merchant LIKE ? OR t.notes LIKE ?)'); const s = `%${q.search}%`; args.push(s, s, s); }
-    const limit = Math.min(parseInt(q.limit || '500', 10) || 500, 5000);
-    const sql = `SELECT t.*, a.name account_name, a.institution_name, a.mask FROM transactions t JOIN accounts a ON a.id = t.account_id
-      ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY t.date DESC, t.id DESC LIMIT ${limit}`;
-    return db.prepare(sql).all(...args);
+    const { where, args } = txFilter(req.query);
+    const limit = Math.min(parseInt(req.query.limit || '500', 10) || 500, 5000);
+    return db.prepare(`${TX_SELECT} WHERE ${where} ORDER BY t.date DESC, t.id DESC LIMIT ${limit}`).all(...args).map(withTags);
+  }));
+  // Totals for the same filters, over every match (not just the rows on screen).
+  app.get('/api/transactions/summary', h(req => {
+    const { where, args } = txFilter(req.query);
+    return db.prepare(`SELECT COUNT(*) count, IFNULL(SUM(CASE WHEN t.duplicate_of IS NULL AND t.amount > 0 THEN t.amount END), 0) inflow,
+      IFNULL(-SUM(CASE WHEN t.duplicate_of IS NULL AND t.amount < 0 THEN t.amount END), 0) outflow FROM transactions t WHERE ${where}`).get(...args);
+  }));
+  app.get('/api/transactions/review-count', h(() => ({ count: db.prepare(`SELECT COUNT(*) n FROM transactions WHERE ${liveTx()} AND reviewed = 0`).get().n })));
+  // One transaction with everything the detail panel shows. For a part of a split, also the original and its other parts.
+  app.get('/api/transactions/:id', h(req => {
+    const t = db.prepare(`${TX_SELECT} WHERE t.id = ?`).get(+req.params.id);
+    if (!t) throw bad('Unknown transaction');
+    const original = t.split_parent_id ? db.prepare(`${TX_SELECT} WHERE t.id = ?`).get(t.split_parent_id) : t.is_split ? t : null;
+    return { ...withTags(t), original, parts: original ? db.prepare('SELECT * FROM transactions WHERE split_parent_id = ? ORDER BY id').all(original.id) : [] };
+  }));
+
+  function setTags(id, tagIds) {
+    db.prepare('DELETE FROM transaction_tags WHERE transaction_id = ?').run(id);
+    for (const t of tagIds) db.prepare('INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) SELECT ?, id FROM tags WHERE id = ?').run(id, +t);
+  }
+  // The same change on many transactions at once.
+  app.post('/api/transactions/bulk', h(req => {
+    const b = req.body || {}, ids = (Array.isArray(b.ids) ? b.ids : []).map(Number).filter(Number.isInteger);
+    if (!ids.length) throw bad('Select at least one transaction');
+    if (b.category !== undefined && !categoryExists(b.category)) throw bad('Unknown category');
+    if (b.addTag && !db.prepare('SELECT 1 FROM tags WHERE id = ?').get(+b.addTag)) throw bad('Unknown tag');
+    db.transaction(() => {
+      for (const id of ids) {
+        if (b.category !== undefined) db.prepare('UPDATE transactions SET category = ?, category_locked = 1, reviewed = 1 WHERE id = ?').run(b.category, id);
+        if (b.reviewed !== undefined) db.prepare('UPDATE transactions SET reviewed = ? WHERE id = ?').run(b.reviewed ? 1 : 0, id);
+        if (b.excluded !== undefined) db.prepare('UPDATE transactions SET excluded = ? WHERE id = ?').run(b.excluded ? 1 : 0, id);
+        if (b.addTag) db.prepare('INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) SELECT id, ? FROM transactions WHERE id = ?').run(+b.addTag, id);
+      }
+    })();
+    return { changed: ids.length };
   }));
   app.put('/api/transactions/:id', h(req => {
     const t = db.prepare('SELECT * FROM transactions WHERE id = ?').get(+req.params.id);
     if (!t) throw bad('Unknown transaction');
     const b = req.body || {};
+    if (b.category !== undefined && !categoryExists(b.category)) throw bad('Unknown category');
     let ruleId = null;
-    if (b.category !== undefined) {
-      if (!db.prepare('SELECT 1 FROM categories WHERE name = ?').get(b.category)) throw bad('Unknown category');
-      db.prepare('UPDATE transactions SET category = ?, category_locked = 1 WHERE id = ?').run(b.category, t.id);
-      if (b.createRule && b.rulePattern) {
-        ruleId = Number(db.prepare('INSERT INTO rules (pattern, match_type, category) VALUES (?, ?, ?)').run(String(b.rulePattern).trim(), 'contains', b.category).lastInsertRowid);
-        reapplyRules(db);
+    db.transaction(() => {
+      if (b.category !== undefined) {
+        db.prepare('UPDATE transactions SET category = ?, category_locked = 1, reviewed = 1 WHERE id = ?').run(b.category, t.id);
+        if (b.createRule && b.rulePattern) {
+          ruleId = Number(db.prepare('INSERT INTO rules (pattern, match_type, category) VALUES (?, ?, ?)').run(String(b.rulePattern).trim(), 'contains', b.category).lastInsertRowid);
+          reapplyRules(db);
+        }
       }
-    }
-    if (b.notes !== undefined) db.prepare('UPDATE transactions SET notes = ? WHERE id = ?').run(b.notes, t.id);
-    if (b.unlock) {
-      db.prepare('UPDATE transactions SET category_locked = 0, category = ? WHERE id = ?').run(categorize(loadContext(db), t), t.id);
-    }
-    if (b.notDuplicate) db.prepare('UPDATE transactions SET duplicate_of = NULL WHERE id = ?').run(t.id);
+      if (b.notes !== undefined) db.prepare('UPDATE transactions SET notes = ? WHERE id = ?').run(b.notes || null, t.id);
+      if (b.reviewed !== undefined) db.prepare('UPDATE transactions SET reviewed = ? WHERE id = ?').run(b.reviewed ? 1 : 0, t.id);
+      if (b.excluded !== undefined) db.prepare('UPDATE transactions SET excluded = ? WHERE id = ?').run(b.excluded ? 1 : 0, t.id);
+      if (Array.isArray(b.tagIds)) setTags(t.id, b.tagIds);
+      if (b.unlock) db.prepare('UPDATE transactions SET category_locked = 0, category = ? WHERE id = ?').run(categorize(loadContext(db), t), t.id);
+      if (b.notDuplicate) db.prepare('UPDATE transactions SET duplicate_of = NULL WHERE id = ?').run(t.id);
+    })();
     return { ok: true, ruleId };
   }));
+  // Split into parts (each with its own category). Replaces any earlier split; the parts must add up exactly.
+  app.put('/api/transactions/:id/split', h(req => {
+    const t = db.prepare('SELECT * FROM transactions WHERE id = ?').get(+req.params.id);
+    if (!t || t.split_parent_id) throw bad('Split the original transaction');
+    if (t.duplicate_of) throw bad('A hidden duplicate can\'t be split');
+    const parts = ((req.body || {}).parts || []).map(p => ({ amount: Math.round(Number(p.amount) * 100), category: p.category, notes: p.notes || null }));
+    if (parts.length < 2) throw bad('A split needs at least two parts');
+    if (parts.some(p => !Number.isFinite(p.amount) || p.amount === 0)) throw bad('Every part needs an amount');
+    if (parts.some(p => !categoryExists(p.category))) throw bad('Every part needs a category');
+    const off = Math.round(t.amount * 100) - parts.reduce((s, p) => s + p.amount, 0);
+    if (off) throw bad(`The parts are off by $${(Math.abs(off) / 100).toFixed(2)}. They must add up to the original amount.`);
+    db.transaction(() => {
+      const tags = tagsOf.all(t.id).map(x => x.id);
+      db.prepare('DELETE FROM transactions WHERE split_parent_id = ?').run(t.id);
+      const ins = db.prepare(`INSERT INTO transactions (account_id, source, date, amount, description, merchant, plaid_category, category, category_locked, pending, notes, reviewed, excluded, split_parent_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1, ?, ?)`);
+      for (const p of parts) setTags(Number(ins.run(t.account_id, t.source, t.date, p.amount / 100, t.description, t.merchant, t.plaid_category, p.category, t.pending, p.notes, t.excluded, t.id).lastInsertRowid), tags);
+      db.prepare('UPDATE transactions SET is_split = 1, reviewed = 1 WHERE id = ?').run(t.id);
+    })();
+  }));
+  app.delete('/api/transactions/:id/split', h(req => {
+    db.transaction(() => {
+      db.prepare('DELETE FROM transactions WHERE split_parent_id = ?').run(+req.params.id);
+      db.prepare('UPDATE transactions SET is_split = 0 WHERE id = ?').run(+req.params.id);
+    })();
+  }));
+
+  // ---- Tags ----
+  app.get('/api/tags', h(() => db.prepare(`SELECT g.*, (SELECT COUNT(*) FROM transaction_tags x JOIN transactions t ON t.id = x.transaction_id
+    WHERE x.tag_id = g.id AND ${liveTx('t')}) tx_count FROM tags g ORDER BY g.name`).all()));
+  app.post('/api/tags', h(req => {
+    const name = String((req.body || {}).name || '').trim();
+    if (!name) throw bad('Name the tag');
+    if (db.prepare('SELECT 1 FROM tags WHERE name = ?').get(name)) throw bad(`The tag "${name}" already exists`);
+    return { id: Number(db.prepare('INSERT INTO tags (name) VALUES (?)').run(name).lastInsertRowid), name };
+  }));
+  app.delete('/api/tags/:id', h(req => { db.prepare('DELETE FROM tags WHERE id = ?').run(+req.params.id); }));
 
   // ---- Categories & rules ----
   app.get('/api/categories', h(() => db.prepare(`SELECT c.*, (SELECT COUNT(*) FROM transactions t WHERE t.category = c.name) tx_count
-    FROM categories c ORDER BY c.archived, c.kind, c.sort, c.name`).all()));
+    FROM categories c ORDER BY c.archived, c.kind, c.sort, c.name`).all().map(c => ({ ...c, group: groupOf(c), bucket: bucketOf(c) }))));
+  app.get('/api/groups', h(() => [...new Set([...GROUPS, ...db.prepare(`SELECT DISTINCT grp FROM categories WHERE grp IS NOT NULL AND kind = 'expense'`).all().map(r => r.grp)])]));
   // Rename, archive/unarchive, change kind or role. A rename carries over to transactions, budgets, rules and schedules.
   app.put('/api/categories/:name', h(req => {
     const old = req.params.name, b = req.body || {};
@@ -195,6 +293,15 @@ function createApp({ db, config, plaid }) {
       if (b.archived !== undefined) {
         if (b.archived && old === 'Uncategorized') throw bad('Uncategorized can\'t be archived');
         db.prepare('UPDATE categories SET archived = ? WHERE name = ?').run(b.archived ? 1 : 0, old);
+      }
+      if (b.group !== undefined) db.prepare('UPDATE categories SET grp = ? WHERE name = ?').run(String(b.group || '').trim() || null, old);
+      if (b.bucket !== undefined) {
+        if (b.bucket && !BUCKETS.includes(b.bucket)) throw bad('Unknown bucket');
+        db.prepare('UPDATE categories SET bucket = ? WHERE name = ?').run(b.bucket || null, old);
+      }
+      // Turning rollover on starts it this month; turning it off forgets what had built up.
+      if (b.rollover !== undefined && Boolean(b.rollover) !== Boolean(cat.rollover_from)) {
+        db.prepare('UPDATE categories SET rollover_from = ? WHERE name = ?').run(b.rollover ? new Date().toISOString().slice(0, 7) : null, old);
       }
       if (b.sort !== undefined) db.prepare('UPDATE categories SET sort = ? WHERE name = ?').run(+b.sort || 0, old);
       const nn = b.newName && String(b.newName).trim();
@@ -245,6 +352,66 @@ function createApp({ db, config, plaid }) {
     del.run(category, month);
     if (amount !== null && amount !== '' && amount !== undefined) db.prepare('INSERT INTO budgets (category, month, amount) VALUES (?, ?, ?)').run(category, month, Number(amount));
   }));
+
+  app.get('/api/budgets/suggestions', h(() => reports.budgetSuggestions(db)));
+
+  // ---- Cash flow, reports, net worth ----
+  const range = q => {
+    if (!isDate(q.from) || !isDate(q.to) || q.from > q.to) throw bad('Choose a start date that is before the end date');
+    return { from: q.from, to: q.to, accountId: q.accountId, tagId: q.tagId };
+  };
+  const pick = (v, list) => (list.includes(v) ? v : list[0]);
+  app.get('/api/flow', h(req => analytics.cashFlow(db, { interval: pick(req.query.interval, ['month', 'quarter', 'year']) })));
+  app.get('/api/flow/detail', h(req => analytics.flowDetail(db, range(req.query))));
+  app.get('/api/reports', h(req => analytics.report(db, { ...range(req.query), kind: pick(req.query.kind, ['expense', 'income']), by: pick(req.query.by, ['category', 'group', 'merchant']) })));
+  app.get('/api/spending-pace', h(() => analytics.spendingPace(db)));
+  app.get('/api/networth', h(req => { analytics.snapshotBalances(db); return analytics.netWorth(db, { from: isDate(req.query.from) ? req.query.from : undefined }); }));
+
+  // ---- Goals ----
+  function cleanGoal(b) {
+    const num = v => { if (v === '' || v === null) return null; const n = Number(v); if (!Number.isFinite(n) || n < 0) throw bad('Amounts must be positive numbers'); return n; };
+    const out = {};
+    if (b.name !== undefined) { out.name = String(b.name).trim(); if (!out.name) throw bad('Name the goal'); }
+    for (const f of ['target_amount', 'monthly', 'apr', 'min_payment']) if (b[f] !== undefined) out[f] = num(b[f]);
+    if (b.target_date !== undefined) { if (b.target_date && !isDate(b.target_date)) throw bad('Target date must be YYYY-MM-DD'); out.target_date = b.target_date || null; }
+    if (b.account_id !== undefined) out.account_id = b.account_id ? +b.account_id : null;
+    if (b.use_balance !== undefined) out.use_balance = b.use_balance ? 1 : 0;
+    return out;
+  }
+  function checkGoal(g) {
+    const a = g.account_id ? db.prepare('SELECT * FROM accounts WHERE id = ?').get(g.account_id) : null;
+    const debt = a && ['credit', 'loan'].includes(a.type);
+    if (g.kind === 'paydown' && !debt) throw bad('Choose the credit card or loan to pay down');
+    if (g.kind === 'save' && !(g.target_amount > 0)) throw bad('Set a target amount');
+    if (g.kind === 'save' && debt) throw bad('Savings can\'t be kept in a credit card or loan');
+    if (g.kind === 'save' && g.use_balance && !a) throw bad('Choose the account whose balance counts');
+    return a;
+  }
+  app.get('/api/goals', h(() => goalList(db)));
+  app.post('/api/goals', h(req => {
+    const g = { ...cleanGoal({ name: '', ...req.body }), kind: req.body.kind === 'paydown' ? 'paydown' : 'save' };
+    const a = checkGoal(g);
+    if (g.kind === 'paydown') g.start_balance = Math.max(0, a.current_balance || 0);
+    const cols = Object.keys(g);
+    return { id: Number(db.prepare(`INSERT INTO goals (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).run(...cols.map(c => g[c])).lastInsertRowid) };
+  }));
+  app.put('/api/goals/:id', h(req => {
+    const old = db.prepare('SELECT * FROM goals WHERE id = ?').get(+req.params.id);
+    if (!old) throw bad('Unknown goal');
+    const g = cleanGoal(req.body || {});
+    const a = checkGoal({ ...old, ...g });
+    if (old.kind === 'paydown' && a.id !== old.account_id) g.start_balance = Math.max(0, a.current_balance || 0);
+    const cols = Object.keys(g);
+    if (cols.length) db.prepare(`UPDATE goals SET ${cols.map(c => `${c} = ?`).join(', ')} WHERE id = ?`).run(...cols.map(c => g[c]), old.id);
+  }));
+  app.delete('/api/goals/:id', h(req => { db.prepare('DELETE FROM goals WHERE id = ?').run(+req.params.id); }));
+  app.post('/api/goals/:id/contributions', h(req => {
+    const { amount, date, note } = req.body || {}, n = Math.round(Number(amount) * 100) / 100;
+    if (!db.prepare(`SELECT 1 FROM goals WHERE id = ? AND kind = 'save' AND use_balance = 0`).get(+req.params.id)) throw bad('Money can\'t be added to this goal by hand');
+    if (!Number.isFinite(n) || n === 0) throw bad('Enter an amount');
+    db.prepare('INSERT INTO goal_contributions (goal_id, date, amount, note) VALUES (?, ?, ?, ?)').run(+req.params.id, isDate(date) ? date : new Date().toISOString().slice(0, 10), n, note || null);
+  }));
+  app.delete('/api/goals/contributions/:id', h(req => { db.prepare('DELETE FROM goal_contributions WHERE id = ?').run(+req.params.id); }));
 
   // ---- Bills, income sources, cash flow ----
   const REC_FIELDS = ['direction', 'name', 'amount', 'amount_mode', 'frequency', 'anchor_date', 'second_day', 'active_months', 'account_id',
@@ -327,6 +494,8 @@ function createApp({ db, config, plaid }) {
       if (cat && cat.kind !== 'expense') throw bad(`${category} is not a spending category`);
       if (cat) db.prepare('UPDATE categories SET archived = 0 WHERE name = ?').run(category);
       else db.prepare(`INSERT INTO categories (name, kind, sort) VALUES (?, 'expense', 100)`).run(category);
+      // In a flex budget, a saved-for bill isn't day-to-day money.
+      if (bucketOf(cat || { name: category }) === 'flex') db.prepare(`UPDATE categories SET bucket = 'nonmonthly' WHERE name = ?`).run(category);
       const row = { ...f, category }, cols = Object.keys(row);
       const id = Number(db.prepare(`INSERT INTO funds (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).run(...cols.map(c => row[c])).lastInsertRowid);
       db.prepare(`INSERT INTO fund_entries (fund_id, date, kind, amount) VALUES (?, ?, 'opening', ?)`).run(id, date, opening);
@@ -390,7 +559,7 @@ function createApp({ db, config, plaid }) {
   // ---- Export ----
   app.get('/api/export/transactions.csv', (req, res) => {
     const rows = db.prepare(`SELECT t.date, a.institution_name bank, a.name account, t.description, t.amount, t.category, t.source, t.pending, t.notes
-      FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.duplicate_of IS NULL ORDER BY t.date`).all();
+      FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE ${liveTx('t')} ORDER BY t.date`).all();
     const esc = v => { const s = v === null || v === undefined ? '' : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
     const cols = ['date', 'bank', 'account', 'description', 'amount', 'category', 'source', 'pending', 'notes'];
     res.type('text/csv').attachment('transactions.csv').send([cols.join(','), ...rows.map(r => cols.map(c => esc(r[c])).join(','))].join('\n'));

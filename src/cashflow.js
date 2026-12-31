@@ -6,7 +6,7 @@
  * leaves checking on the card's due date. So "cash after cards" = spending cash − card balances,
  * and the projection shows when each bill, card payment and paycheck actually hits checking.
  */
-const { getSettings, paycheckCategories, inList } = require('./db');
+const { getSettings, paycheckCategories, inList, liveTx, reportTx } = require('./db');
 const { expectedPaydays } = require('./paySchedule');
 
 const pad = n => String(n).padStart(2, '0');
@@ -73,7 +73,7 @@ function candidateTransactions(db, item, from, to) {
   else if (item.category) { match = 'category = ?'; args = [from, to, item.category]; }
   else return [];
   let sql = `SELECT id, date, amount, description, merchant, account_id FROM transactions
-    WHERE duplicate_of IS NULL AND date BETWEEN ? AND ? AND ${match}
+    WHERE ${item.match_pattern ? 'duplicate_of IS NULL AND split_parent_id IS NULL' : liveTx()} AND date BETWEEN ? AND ? AND ${match}
       AND amount ${item.direction === 'in' ? '> 0' : '< 0'}`;
   if (item.account_id && item.pay_method === 'card' && isInfrequent(item)) sql += " AND account_id IN (SELECT id FROM accounts WHERE type = 'credit')";
   else if (item.account_id) { sql += ' AND account_id = ?'; args.push(item.account_id); }
@@ -158,9 +158,9 @@ function cardStatus(db, card, today = todayStr()) {
   const prevClose = lastOnOrBefore(addDays(close, -1), card.statement_close_day);
   const dueForClose = c => firstAfter(c, card.payment_due_day);
   const sumAfter = (d, where = '') => db.prepare(`SELECT IFNULL(SUM(amount), 0) s FROM transactions
-    WHERE account_id = ? AND duplicate_of IS NULL AND date > ? ${where}`).get(card.id, d).s;
+    WHERE account_id = ? AND ${liveTx()} AND date > ? ${where}`).get(card.id, d).s;
   const paymentsAfter = d => db.prepare(`SELECT IFNULL(SUM(t.amount), 0) s FROM transactions t JOIN categories c ON c.name = t.category
-    WHERE t.account_id = ? AND t.duplicate_of IS NULL AND t.date > ? AND t.amount > 0 AND c.kind = 'transfer'`).get(card.id, d).s;
+    WHERE t.account_id = ? AND ${liveTx('t')} AND t.date > ? AND t.amount > 0 AND c.kind = 'transfer'`).get(card.id, d).s;
 
   // If the statement that closed last cycle isn't due yet (due day falls after this close), it's the one being paid.
   let stmtClose = close;
@@ -177,7 +177,7 @@ function cardStatus(db, card, today = todayStr()) {
   out.nextStatementCloseDate = nextClose < close ? close : nextClose;
   out.followingDueDate = dueForClose(out.nextStatementCloseDate);
   out.chargesSinceClose = r2(-db.prepare(`SELECT IFNULL(SUM(amount), 0) s FROM transactions
-    WHERE account_id = ? AND duplicate_of IS NULL AND date > ? AND amount < 0`).get(card.id, close).s);
+    WHERE account_id = ? AND ${liveTx()} AND date > ? AND amount < 0`).get(card.id, close).s);
   out.estimate = true;
   return out;
 }
@@ -200,7 +200,7 @@ function cardAccounts(db) {
 
 /** Average paycheck deposit (per payday) over the last 4 months, for projecting the primary paycheck. */
 function typicalPaycheck(db, today) {
-  const r = db.prepare(`SELECT AVG(amount) a, COUNT(*) n FROM transactions WHERE duplicate_of IS NULL AND category IN ${inList(paycheckCategories(db))}
+  const r = db.prepare(`SELECT AVG(amount) a, COUNT(*) n FROM transactions WHERE ${liveTx()} AND category IN ${inList(paycheckCategories(db))}
     AND amount > 0 AND date >= ?`).get(addDays(today, -120));
   return r.n ? r2(r.a) : 0;
 }
@@ -339,9 +339,9 @@ function incomeBySource(db, { months = 12, today = todayStr() } = {}) {
   for (let k = 0; k < months; k++) { ym.unshift(`${y}-${pad(m)}`); if (--m < 1) { m = 12; y--; } }
   const from = `${ym[0]}-01`;
   const cats = db.prepare(`SELECT name, role FROM categories WHERE kind = 'income' AND (archived = 0 OR name IN
-    (SELECT DISTINCT category FROM transactions WHERE date >= ? AND duplicate_of IS NULL)) ORDER BY sort, name`).all(from);
+    (SELECT DISTINCT category FROM transactions WHERE date >= ? AND ${reportTx()})) ORDER BY sort, name`).all(from);
   const actual = db.prepare(`SELECT category, substr(date, 1, 7) ym, SUM(amount) total FROM transactions
-    WHERE duplicate_of IS NULL AND amount > 0 AND date >= ? GROUP BY category, ym`).all(from);
+    WHERE ${reportTx()} AND amount > 0 AND date >= ? GROUP BY category, ym`).all(from);
   const schedules = db.prepare(`SELECT * FROM recurring WHERE direction = 'in' AND active = 1`).all();
   const plan = db.prepare('SELECT category, month, amount FROM budgets').all();
   const nextYm = (() => { let [yy, mm] = endYm.split('-').map(Number); if (++mm > 12) { mm = 1; yy++; } return `${yy}-${pad(mm)}`; })();
@@ -375,7 +375,7 @@ const normalizeDesc = s => String(s || '').toUpperCase().replace(/[#*]/g, ' ').r
 function suggestRecurring(db, today = todayStr()) {
   const txs = db.prepare(`SELECT t.id, t.date, t.amount, t.description, t.merchant, t.account_id, t.category, c.kind,
       a.type account_type FROM transactions t JOIN categories c ON c.name = t.category JOIN accounts a ON a.id = t.account_id
-    WHERE t.duplicate_of IS NULL AND t.date >= ? AND c.kind != 'transfer' ORDER BY t.date`).all(addDays(today, -215));
+    WHERE ${liveTx('t')} AND t.date >= ? AND c.kind != 'transfer' ORDER BY t.date`).all(addDays(today, -215));
   const existing = db.prepare('SELECT match_pattern FROM recurring WHERE match_pattern IS NOT NULL').all().map(r => r.match_pattern.toLowerCase());
   // Categories a bill or income source already tracks (by category, with no pattern) are covered.
   const coveredCats = new Set(db.prepare(`SELECT DISTINCT category FROM recurring WHERE category IS NOT NULL AND match_pattern IS NULL`).all().map(r => r.category));

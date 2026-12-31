@@ -15,6 +15,7 @@
  * Between charging the bill to a card and moving the money, vault > available. That gap is `toMove`.
  */
 const cashflow = require('./cashflow');
+const { liveTx, reportTx } = require('./db');
 
 const pad = n => String(n).padStart(2, '0');
 const r2 = n => Math.round((n || 0) * 100) / 100;
@@ -32,7 +33,7 @@ function balances(db, fund, asOf) {
     FROM fund_entries WHERE fund_id = ? AND date <= ?`).get(fund.id, asOf);
   const opening = openingOf(db, fund);
   const s = db.prepare(`SELECT IFNULL(-SUM(amount), 0) spent, IFNULL(-SUM(CASE WHEN account_id = ? THEN amount ELSE 0 END), 0) direct
-    FROM transactions WHERE duplicate_of IS NULL AND category = ? AND date > ? AND date <= ?`)
+    FROM transactions WHERE ${reportTx()} AND category = ? AND date > ? AND date <= ?`)
     .get(fund.account_id, fund.category, opening.date, asOf);
   // Spending straight from the savings account has already left it, so there is nothing to move.
   const vault = r2(e.putIn - e.released - s.direct), available = r2(e.putIn - s.spent);
@@ -48,13 +49,13 @@ function syncFund(db, fund, today) {
     if (d > opening.date && d <= today) ins.run(fund.id, d, fund.monthly_amount, ym);
   }
   if (!fund.account_id || balances(db, fund, today).toMove <= 0) return;
-  const charges = db.prepare(`SELECT date, -amount amt FROM transactions WHERE duplicate_of IS NULL AND category = ? AND amount < 0
+  const charges = db.prepare(`SELECT date, -amount amt FROM transactions WHERE ${reportTx()} AND category = ? AND amount < 0
     AND date > ? AND date BETWEEN ? AND ? AND account_id != ? ORDER BY date`)
     .all(fund.category, opening.date, cashflow.addDays(today, -120), today, fund.account_id);
   if (!charges.length) return;
   // The transfer can come a few days before the charge posts.
   const transfers = db.prepare(`SELECT t.id, t.date, -t.amount amt FROM transactions t JOIN categories c ON c.name = t.category
-    WHERE t.duplicate_of IS NULL AND t.pending = 0 AND c.kind = 'transfer' AND t.account_id = ? AND t.amount < 0
+    WHERE ${liveTx('t')} AND t.pending = 0 AND c.kind = 'transfer' AND t.account_id = ? AND t.amount < 0
       AND t.date > ? AND t.date BETWEEN ? AND ? AND t.id NOT IN (SELECT transaction_id FROM fund_entries WHERE transaction_id IS NOT NULL)
     ORDER BY t.date`).all(fund.account_id, opening.date, cashflow.addDays(charges[0].date, -7), today);
   for (const t of transfers) {
@@ -106,8 +107,8 @@ function misfiled(db, fund, today) {
   for (const item of db.prepare(`SELECT * FROM recurring WHERE direction = 'out' AND active = 1 AND category = ? AND match_pattern IS NOT NULL`).all(fund.category)) {
     for (const o of cashflow.scheduleWithStatus(db, item, cashflow.addDays(today, -60), cashflow.addDays(today, 45), today)) {
       if (!o.transaction || o.transaction.date <= opening.date) continue;
-      const t = db.prepare('SELECT id, date, amount, description, category FROM transactions WHERE id = ?').get(o.transaction.id);
-      if (t.category !== fund.category) return t;
+      const t = db.prepare('SELECT id, date, amount, description, category, is_split FROM transactions WHERE id = ?').get(o.transaction.id);
+      if (!t.is_split && t.category !== fund.category) return t;
     }
   }
   return null;

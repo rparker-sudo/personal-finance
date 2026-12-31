@@ -7,6 +7,7 @@ const cf = require('../src/cashflow');
 const funds = require('../src/funds');
 const { insights } = require('../src/insights');
 const { budgetReport } = require('../src/reports');
+const { goalList } = require('../src/goals');
 
 const get = (db, today) => funds.listFunds(db, { today })[0];
 const tx = (db, account, date, amount, description, category) => Number(db.prepare(`INSERT INTO transactions (account_id, source, date, amount, description, category)
@@ -138,6 +139,22 @@ test('a payment filed under another category is pointed out', () => {
   db.prepare(`UPDATE recurring SET match_pattern = 'oc tax'`).run();
   tx(db, card, '2026-12-03', -3600, 'OC TAX', 'Taxes');
   assert.equal(get(db, '2026-12-04').misfiled.category, 'Taxes');
+});
+
+test('works with flex budgets, goals, splits and excluded transactions', () => {
+  const { db, sav, card } = setup();
+  db.prepare(`INSERT INTO goals (kind, name, account_id) VALUES ('save', 'Trip', ?)`).run(sav);
+  db.prepare(`INSERT INTO goal_contributions (goal_id, date, amount) VALUES (1, '2026-10-01', 1000)`).run();
+  assert.equal(goalList(db, '2026-12-02').accounts[0].allocated, 4600, 'the vault and the goal share the savings account');
+  const id = tx(db, card, '2026-12-03', -3700, 'OC TAX', 'Uncategorized');
+  db.prepare('UPDATE transactions SET is_split = 1 WHERE id = ?').run(id);
+  for (const [amount, cat] of [[-3600, 'Property Tax'], [-100, 'Fees']]) db.prepare('UPDATE transactions SET split_parent_id = ? WHERE id = ?').run(id, tx(db, card, '2026-12-03', amount, 'OC TAX', cat));
+  assert.equal(get(db, '2026-12-04').toMove, 3600, 'only the split part in the category');
+  const b = budgetReport(db, '2026-12', { today: '2026-12-04' });
+  assert.deepEqual([b.buckets.nonmonthly.budget, b.buckets.nonmonthly.spent, b.buckets.nonmonthly.remaining], [600, 3600, 0]);
+  assert.equal(b.totalSpent, 700);
+  db.prepare(`UPDATE transactions SET excluded = 1 WHERE category = 'Property Tax'`).run();
+  assert.equal(get(db, '2026-12-04').available, 3600);
 });
 
 test('API: create, validate, edit, rename category, delete account and fund', async t => {
