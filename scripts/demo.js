@@ -60,12 +60,14 @@ rec.run('out', 'Mortgage', 2150, 'monthly', `${month(-1)}-01`, chk, 'cash', 'Hou
 rec.run('out', 'Internet', 70, 'monthly', `${month(-1)}-11`, chk, 'cash', 'Utilities', 'fiber', 1, all); rec.run('out', 'Car loan', 310, 'monthly', `${month(-1)}-18`, chk, 'cash', 'Loans', 'tidewater', 1, all);
 rec.run('out', 'Streamly', 15.99, 'monthly', `${month(-1)}-03`, card, 'card', 'Subscriptions', 'streamly', 1, all);
 
-// Property tax, saved for monthly in savings and charged to the card earlier this month.
+// Property tax, saved for monthly in a vault account of its own, and charged to the card earlier this month.
 db.prepare("INSERT INTO categories (name, kind) VALUES ('Property Tax', 'expense')").run();
 const dueMonths = [+month(0).slice(5), +month(6).slice(5)].sort((a, b) => a - b).join(',');
 rec.run('out', 'Property tax', 2400, 'monthly', `${month(0)}-10`, card, 'card', 'Property Tax', 'county tax', 0, dueMonths);
-const fund = db.prepare("INSERT INTO funds (name, category, account_id, monthly_amount) VALUES ('Property Tax', 'Property Tax', ?, 400)").run(sav).lastInsertRowid;
-db.prepare("INSERT INTO fund_entries (fund_id, date, kind, amount) VALUES (?, ?, 'opening', 400)").run(fund, `${month(-5)}-02`);
+const vault = acct('Harbor Credit Union', 'Property Tax Vault', '4436', 'depository', 2400, {}); db.prepare('UPDATE accounts SET counts_as_cash = 0 WHERE id = ?').run(vault);
+for (let m = -5; m <= 0; m++) { add(chk, `${month(m)}-01`, -400, 'Transfer To Vault', 'Transfer'); add(vault, `${month(m)}-01`, 400, 'Transfer From Checking', 'Transfer'); }
+const fund = db.prepare("INSERT INTO funds (name, category, account_id, monthly_amount, track_account) VALUES ('Property Tax', 'Property Tax', ?, 400, 1)").run(vault).lastInsertRowid;
+db.prepare("INSERT INTO fund_entries (fund_id, date, kind, amount) VALUES (?, ?, 'opening', 0)").run(fund, day(-(+today.slice(8)) - 160));
 add(card, today, -2400, 'County Tax Collector', 'Property Tax');
 db.prepare('UPDATE accounts SET current_balance = current_balance + 2400 WHERE id = ?').run(card);
 

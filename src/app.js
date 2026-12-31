@@ -102,6 +102,7 @@ function createApp({ db, config, plaid }) {
     if (!a || a.source !== 'csv') throw bad('Only CSV accounts can be deleted (Plaid accounts can be hidden)');
     db.transaction(() => {
       db.prepare('UPDATE bonuses SET account_id = NULL WHERE account_id = ?').run(a.id);
+      for (const f of db.prepare('SELECT id FROM funds WHERE account_id = ? AND track_account = 1').all(a.id)) funds.stopTracking(db, f.id);
       db.prepare('UPDATE funds SET account_id = NULL WHERE account_id = ?').run(a.id);
       db.prepare('UPDATE transactions SET duplicate_of = NULL WHERE duplicate_of IN (SELECT id FROM transactions WHERE account_id = ?)').run(a.id);
       db.prepare('DELETE FROM transactions WHERE account_id = ?').run(a.id);
@@ -478,8 +479,17 @@ function createApp({ db, config, plaid }) {
       if (!Number.isInteger(out.contribution_day) || out.contribution_day < 1 || out.contribution_day > 31) throw bad('Day of the month must be 1 to 31');
     }
     if (b.account_id !== undefined) out.account_id = b.account_id ? accountOr400(b.account_id).id : null;
-    for (const f of ['from_cash', 'to_cash']) if (b[f] !== undefined) out[f] = b[f] ? 1 : 0;
+    for (const f of ['from_cash', 'to_cash', 'track_account']) if (b[f] !== undefined) out[f] = b[f] ? 1 : 0;
     return out;
+  }
+  // An account whose real balance is a fund's vault can't hold anything else.
+  function checkTracking(f) {
+    if (f.track_account) {
+      if (!f.account_id) throw bad('Choose the vault\'s account first');
+      if (accountOr400(f.account_id).current_balance === null) throw bad('That account has no balance yet. Sync it first.');
+    }
+    const other = f.account_id && db.prepare('SELECT name, track_account FROM funds WHERE account_id = ? AND id != ? ORDER BY track_account DESC').get(f.account_id, f.id || 0);
+    if (other && (f.track_account || other.track_account)) throw bad(`The ${other.name} fund uses that account too, so it can't be only for one fund`);
   }
   app.get('/api/funds', h(() => funds.listFunds(db)));
   app.post('/api/funds', h(req => {
@@ -488,6 +498,7 @@ function createApp({ db, config, plaid }) {
     const opening = amountOf(b.opening_amount ?? 0, 'Amount in the vault'), date = b.opening_date || today;
     if (!category) throw bad('Category is required');
     if (!isDate(date) || date > today) throw bad('The opening date must be today or earlier');
+    checkTracking(f);
     if (db.prepare('SELECT 1 FROM funds WHERE category = ?').get(category)) throw bad(`${category} already has a fund`);
     return db.transaction(() => {
       const cat = db.prepare('SELECT * FROM categories WHERE name = ?').get(category);
@@ -504,15 +515,19 @@ function createApp({ db, config, plaid }) {
   }));
   app.put('/api/funds/:id', h(req => {
     const f = fundOr400(req.params.id), r = cleanFund(req.body || {}, false), cols = Object.keys(r);
+    checkTracking({ ...f, ...r });
     funds.syncFund(db, f, new Date().toISOString().slice(0, 10)); // deposits already due keep the old amount
+    if (f.track_account && r.track_account === 0) funds.stopTracking(db, f.id);
     if (cols.length) db.prepare(`UPDATE funds SET ${cols.map(c => `${c} = ?`).join(', ')} WHERE id = ?`).run(...cols.map(c => r[c]), f.id);
   }));
   app.delete('/api/funds/:id', h(req => { db.prepare('DELETE FROM funds WHERE id = ?').run(+req.params.id); }));
-  app.post('/api/funds/:id/release', h(req => { funds.release(db, fundOr400(req.params.id).id); }));
-  app.post('/api/funds/:id/balance', h(req => { funds.setVaultBalance(db, fundOr400(req.params.id).id, amountOf(req.body.amount, 'Amount in the vault')); }));
+  const byHand = id => { const f = fundOr400(id); if (f.track_account) throw bad('This fund follows its account, so there is nothing to enter by hand'); return f; };
+  app.post('/api/funds/:id/release', h(req => { funds.release(db, byHand(req.params.id).id); }));
+  app.post('/api/funds/:id/balance', h(req => { funds.setVaultBalance(db, byHand(req.params.id).id, amountOf(req.body.amount, 'Amount in the vault')); }));
   app.put('/api/funds/:id/entries/:entryId', h(req => {
     const e = db.prepare('SELECT * FROM fund_entries WHERE id = ? AND fund_id = ?').get(+req.params.entryId, +req.params.id);
     if (!e) throw bad('Unknown entry');
+    byHand(req.params.id);
     const amount = e.kind === 'adjust' ? Number(req.body.amount) : amountOf(req.body.amount, 'Amount');
     if (!Number.isFinite(amount)) throw bad('Amount must be a number');
     // Kept even at $0, so a skipped month or an unmatched transfer isn't added again.

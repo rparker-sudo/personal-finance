@@ -304,6 +304,7 @@ function migrate(db) {
   addTo('categories', 'role', 'TEXT');                           // reimbursable | reimbursement | NULL
   addTo('rules', 'direction', 'TEXT');                           // in | out | NULL (both)
   addTo('recurring', 'end_date', 'TEXT');
+  addTo('funds', 'track_account', 'INTEGER NOT NULL DEFAULT 0'); // the account holds only this fund: use its real balance and transfers
   addTo('categories', 'grp', 'TEXT');           // group on the budget page; NULL = guessed from the name
   addTo('categories', 'bucket', 'TEXT');        // fixed | nonmonthly | flex; NULL = guessed from the name
   addTo('categories', 'rollover_from', 'TEXT'); // YYYY-MM the rollover starts; NULL = off

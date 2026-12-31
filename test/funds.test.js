@@ -157,6 +157,82 @@ test('works with flex budgets, goals, splits and excluded transactions', () => {
   assert.equal(get(db, '2026-12-04').available, 3600);
 });
 
+// The vault is an account of its own. Its balance is what the listed transactions add up to.
+function tracked(moves, balance) {
+  const s = setup();
+  s.db.prepare(`UPDATE funds SET track_account = 1`).run();
+  for (const [date, amount, cat = 'Transfer'] of moves) tx(s.db, s.sav, date, amount, 'VAULT', cat);
+  s.db.prepare('UPDATE accounts SET current_balance = ? WHERE id = ?').run(balance ?? moves.reduce((t, m) => t + m[1], 0), s.sav);
+  return s;
+}
+const MONTHLY = ['07', '08', '09', '10', '11', '12'].map(m => [`2026-${m}-02`, 600]);
+
+test('own account: real balance, deposits and interest; transfer out settles the bill', () => {
+  const { db, sav, card } = tracked([...MONTHLY, ['2026-11-30', 5, 'Interest']]);
+  let f = get(db, '2026-12-03');
+  assert.deepEqual([f.vault, f.available, f.lastDeposit.status, f.lastDeposit.on], [3605, 3605, 'received', '2026-12-02']);
+  assert.equal(db.prepare(`SELECT COUNT(*) n FROM fund_entries WHERE kind != 'opening'`).get().n, 0, 'nothing is assumed');
+  tx(db, card, '2026-12-05', -3600, 'OC TAX', 'Property Tax');
+  f = get(db, '2026-12-06');
+  assert.deepEqual([f.vault, f.available, f.toMove], [3605, 5, 3600]);
+  tx(db, sav, '2026-12-08', -3600, 'TO CHECKING', 'Transfer');
+  db.prepare('UPDATE accounts SET current_balance = 5 WHERE id = ?').run(sav);
+  f = get(db, '2026-12-09');
+  assert.deepEqual([f.vault, f.available, f.toMove, f.activity[0].type], [5, 5, 0, 'moved']);
+  const row = m => budgetReport(db, m, { today: '2026-12-31' }).rows.find(r => r.category === 'Property Tax').fund;
+  assert.deepEqual([row('2026-11').setAside, row('2026-11').balance, row('2026-12').counted, row('2026-12').balance], [600, 3005, 600, 5]);
+});
+
+test('own account: money moved before the charge posts, and money taken out for something else', () => {
+  let { db, card } = tracked([...MONTHLY, ['2026-12-03', -3600]]);
+  tx(db, card, '2026-12-06', -3600, 'OC TAX', 'Property Tax');
+  assert.deepEqual([get(db, '2026-12-07').available, get(db, '2026-12-07').toMove], [0, 0]);
+  ({ db, card } = tracked([...MONTHLY, ['2026-09-10', -500]]));
+  tx(db, card, '2026-12-06', -3600, 'OC TAX', 'Property Tax');
+  assert.deepEqual([get(db, '2026-12-07').available, get(db, '2026-12-07').toMove], [-500, 3100]);
+  assert.equal(budgetReport(db, '2026-09', { today: '2026-12-07' }).rows.find(r => r.category === 'Property Tax').fund.setAside, 100);
+});
+
+test('own account: a missing deposit is reported, a late or early one is not', () => {
+  const { db, sav } = tracked(MONTHLY.slice(0, 5));
+  const said = day => insights(db, { today: day }).some(i => /No Property Tax deposit seen/.test(i.title));
+  assert.equal(get(db, '2026-12-05').lastDeposit.status, 'waiting');
+  assert.equal(get(db, '2026-12-05').shortfall.date, '2027-04-10', 'December is fine: a deposit on its way still counts in the plan');
+  assert.ok(!said('2026-12-05') && said('2026-12-09'));
+  assert.equal(get(db, '2026-12-09').shortfall.amount, 600);
+  db.prepare(`UPDATE accounts SET balance_updated_at = '2026-12-03 08:00:00' WHERE id = ?`).run(sav);
+  assert.ok(!said('2026-12-09'), 'not until the account has been synced');
+  tx(db, sav, '2026-11-29', 600, 'EARLY', 'Transfer');
+  db.prepare('UPDATE accounts SET current_balance = 3600 WHERE id = ?').run(sav);
+  assert.equal(get(db, '2026-12-09').lastDeposit.on, '2026-11-29');
+  assert.ok(!get(db, '2026-11-30').deposits.includes('2026-12-01'), 'an early deposit is not expected again');
+});
+
+test('own account: turning it off keeps the numbers', () => {
+  const { db, card, id } = tracked([...MONTHLY.slice(0, 5), ['2026-12-02', 700], ['2026-11-30', 5, 'Interest'], ['2026-12-06', -1000]]);
+  tx(db, card, '2026-12-05', -3600, 'OC TAX', 'Property Tax');
+  const pick = f => [f.vault, f.available, f.toMove], before = pick(get(db, '2026-12-08'));
+  assert.deepEqual(before, [2705, 105, 2600]);
+  funds.stopTracking(db, id, '2026-12-08');
+  assert.deepEqual(pick(get(db, '2026-12-08')), before);
+  assert.equal(get(db, '2027-01-02').available, 705, 'then back to the schedule');
+});
+
+test('API: an account can follow only one fund', async t => {
+  const { db, sav, id } = setup();
+  const server = createApp({ db, config: { plaidEnv: 'sandbox' }, plaid: {} }).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(r => server.once('listening', r));
+  const call = async (method, url, body) => (await fetch(`http://127.0.0.1:${server.address().port}${url}`, { method, headers: { 'Content-Type': 'application/json', 'X-Budget-App': '1' }, body: JSON.stringify(body) })).status;
+  assert.equal(await call('PUT', `/api/funds/${id}`, { track_account: true }), 200);
+  assert.equal(await call('POST', '/api/funds', { name: 'Car', monthly_amount: 5, account_id: sav }), 400);
+  assert.equal(await call('POST', `/api/funds/${id}/balance`, { amount: 5 }), 400);
+  assert.equal(await call('PUT', `/api/funds/${id}`, { account_id: '' }), 400);
+  assert.equal(await call('DELETE', `/api/accounts/${sav}`), 200);
+  const f = funds.listFunds(db)[0];
+  assert.deepEqual([f.tracked, f.vault], [false, 20000], 'deleting the account keeps the balance');
+});
+
 test('API: create, validate, edit, rename category, delete account and fund', async t => {
   const { db, sav } = setup();
   db.prepare('DELETE FROM funds').run();

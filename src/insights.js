@@ -92,7 +92,12 @@ function insights(db, { today = todayStr() } = {}) {
   for (const f of funds) {
     if (f.toMove > 0) {
       out.push({ level: 'warn', title: `Move ${money(f.toMove)} out of your ${f.name} vault`,
-        detail: `The bill has been paid, so this money is free to ${f.returnsToCash ? 'move to checking and pay the card' : 'use'}. It's marked done when the transfer shows up, or mark it yourself.`, link: '#goals' });
+        detail: `The bill has been paid, so this money is free to ${f.returnsToCash ? 'move to checking and pay the card' : 'use'}. It's marked done when the transfer shows up${f.tracked ? '' : ', or mark it yourself'}.`, link: '#goals' });
+    }
+    if (f.lastDeposit && f.lastDeposit.status === 'missing') {
+      const d = f.lastDeposit;
+      out.push({ level: 'warn', title: `No ${f.name} deposit seen since ${fmtDay(d.date)}`,
+        detail: d.received > 0 ? `Only ${money(d.received)} of ${money(f.monthly_amount)} has reached ${f.account_name}.` : `${money(f.monthly_amount)} was planned, but nothing has reached ${f.account_name}. If you did move it, check that the transaction is categorized as a transfer.`, link: '#goals' });
     }
     if (f.available < 0) {
       out.push({ level: 'alert', title: `${f.name} fund came up ${money(f.available)} short`, detail: 'More was spent than had been set aside. The next deposits make up the difference.', link: '#goals' });
