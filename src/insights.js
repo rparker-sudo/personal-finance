@@ -5,6 +5,7 @@
  */
 const { budgetReport, monthAdd } = require('./reports');
 const cashflow = require('./cashflow');
+const { listFunds } = require('./funds');
 
 const r2 = n => Math.round((n || 0) * 100) / 100;
 const fmtDay = d => new Date(d + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
@@ -19,14 +20,16 @@ function insights(db, { today = todayStr() } = {}) {
   const month = today.slice(0, 7);
   const dim = new Date(Date.UTC(+month.slice(0, 4), +month.slice(5), 0)).getUTCDate();
   const frac = +today.slice(8) / dim;
-  const cur = budgetReport(db, month);
-  const past = [1, 2, 3].map(k => budgetReport(db, monthAdd(month, -k)));
+  const cur = budgetReport(db, month, { today });
+  const past = [1, 2, 3].map(k => budgetReport(db, monthAdd(month, -k), { today }));
+  const funds = listFunds(db, { today });
+  const fundCats = new Set(funds.map(f => f.category));
   const hasHistory = past.some(p => p.totalSpent > 0);
   const billCats = new Set(db.prepare(`SELECT DISTINCT category FROM recurring WHERE direction = 'out' AND active = 1 AND category IS NOT NULL`).all().map(r => r.category));
 
   // This month: over budget, and on pace to go over (variable categories only).
   for (const r of cur.rows) {
-    if (r.budget === null || r.budget <= 0) continue;
+    if (r.fund || r.budget === null || r.budget <= 0) continue; // funds are checked below
     if (r.spent > r.budget) {
       out.push({ level: 'alert', title: `${r.category} is ${money(r.spent - r.budget)} over budget`,
         detail: `${money(r.spent)} spent of ${money(r.budget)} in ${mName(month)}.`, link: `#transactions?category=${encodeURIComponent(r.category)}` });
@@ -42,6 +45,7 @@ function insights(db, { today = todayStr() } = {}) {
     const cats = new Set(past.flatMap(p => p.rows.map(r => r.category)));
     const under = [];
     for (const cat of cats) {
+      if (fundCats.has(cat)) continue;
       const rows = past.map(p => p.rows.find(r => r.category === cat)).filter(Boolean);
       const budgeted = rows.filter(r => r.budget > 0);
       if (budgeted.length < 2) continue;
@@ -77,7 +81,38 @@ function insights(db, { today = todayStr() } = {}) {
       const net = r2(last.income.totalActual - last.totalSpent);
       out.push({ level: net >= 0 ? 'good' : 'warn',
         title: net >= 0 ? `${mName(last.month)}: ${money(net)} more came in than went out` : `${mName(last.month)}: spent ${money(net)} more than came in`,
-        detail: `Income ${money(last.income.totalActual)} (planned ${money(last.income.totalPlanned)}), spending ${money(last.totalSpent)} (planned ${money(last.totalBudget)}).`, link: '#budgets' });
+        detail: `Income ${money(last.income.totalActual)} (planned ${money(last.income.totalPlanned)}), spending${funds.length ? ' and set-asides' : ''} ${money(last.totalSpent)} (planned ${money(last.totalBudget)}).`, link: '#budgets' });
+    }
+  }
+
+  // Set-aside funds.
+  for (const f of funds) {
+    if (f.toMove > 0) {
+      out.push({ level: 'warn', title: `Move ${money(f.toMove)} out of your ${f.name} vault`,
+        detail: `The bill has been paid, so this money is free to ${f.returnsToCash ? 'move to checking and pay the card' : 'use'}. It's marked done when the transfer shows up, or mark it yourself.`, link: '#cashflow' });
+    }
+    if (f.available < 0) {
+      out.push({ level: 'alert', title: `${f.name} fund came up ${money(f.available)} short`, detail: 'More was spent than had been set aside. The next deposits make up the difference.', link: '#cashflow' });
+    }
+    if (f.shortfall) {
+      const s = f.shortfall;
+      out.push({ level: 'warn', title: `${f.name} fund will be ${money(s.amount)} short on ${fmtDay(s.date)}`,
+        detail: f.suggestedMonthly ? `Add ${money(f.topUp)} once, or set aside ${money(f.suggestedMonthly)}/month instead of ${money(f.monthly_amount)}.` : `No deposits are left before then, so add ${money(f.topUp)} yourself.`, link: '#cashflow' });
+    } else if (f.nextBill && f.nextBill.date <= cashflow.addDays(today, 30)) {
+      out.push({ level: 'good', title: `${f.nextBill.name} (${money(f.nextBill.amount)}) is covered`, detail: `Due ${fmtDay(f.nextBill.date)}, paid from your ${f.name} fund.`, link: '#cashflow' });
+    }
+    if (f.misfiled) {
+      out.push({ level: 'warn', title: `Is this your ${f.name} payment?`,
+        detail: `${f.misfiled.description} (${money(f.misfiled.amount)}, ${f.misfiled.date}) is filed under ${f.misfiled.category}. Change it to ${f.category} so the fund counts it.`,
+        link: `#transactions?category=${encodeURIComponent(f.misfiled.category)}` });
+    }
+  }
+  // The vaults can't hold more than the savings account they're in.
+  for (const id of new Set(funds.map(f => f.account_id).filter(Boolean))) {
+    const inIt = funds.filter(f => f.account_id === id), total = r2(inIt.reduce((s, f) => s + f.vault, 0)), bal = inIt[0].account_balance;
+    if (bal !== null && total > bal + 1) {
+      out.push({ level: 'warn', title: `${inIt[0].account_name} holds less than your set-aside funds`,
+        detail: `Funds add up to ${money(total)}, but the account has ${money(bal)}. Check what each vault really holds and update it.`, link: '#cashflow' });
     }
   }
 

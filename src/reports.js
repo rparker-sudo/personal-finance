@@ -63,7 +63,8 @@ function overview(db) {
   };
 }
 
-function budgetReport(db, month) {
+function budgetReport(db, month, { today = todayStr() } = {}) {
+  const funds = require('./funds').fundsForMonth(db, month, today);
   // Archived categories only show up when they still have activity that month.
   const cats = db.prepare(`SELECT name, kind, role FROM categories WHERE kind IN ('expense', 'income')
     AND (archived = 0 OR name IN (SELECT category FROM transactions WHERE substr(date, 1, 7) = ? AND duplicate_of IS NULL))
@@ -79,6 +80,9 @@ function budgetReport(db, month) {
   const rows = cats.filter(c => c.kind === 'expense').map(c => {
     const p = planFor(c.name);
     const spent = r2(-(actual[c.name] || 0));
+    // A set-aside fund: the plan is the monthly deposit, and what's left carries forward.
+    const fund = funds[c.name];
+    if (fund) return { category: c.name, role: c.role, budget: fund.planned, defaultBudget: null, isOverride: false, spent, remaining: r2(fund.planned - fund.counted), fund };
     return { category: c.name, role: c.role, ...p, spent, remaining: p.budget === null ? null : r2(p.budget - spent) };
   }).filter(r => r.budget !== null || r.spent !== 0);
 
@@ -97,7 +101,7 @@ function budgetReport(db, month) {
   }).filter(r => r.budget !== null || r.received !== 0 || r.paydays);
 
   const totalBudget = r2(rows.reduce((s, r) => s + (r.budget || 0), 0));
-  const totalSpent = r2(rows.reduce((s, r) => s + r.spent, 0));
+  const totalSpent = r2(rows.reduce((s, r) => s + (r.fund ? r.fund.counted : r.spent), 0));
   const unbudgetedSpent = r2(rows.filter(r => r.budget === null).reduce((s, r) => s + r.spent, 0));
   const income = {
     rows: incomeRows,
