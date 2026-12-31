@@ -247,10 +247,21 @@ function openDb(file) {
   const db = new Database(file);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
+  copyBeforeUpgrade(db, file);
   db.exec(SCHEMA);
   migrate(db);
   seed(db);
   return db;
+}
+
+/** Keep one untouched copy of a database from before the 2026 redesign. Its name keeps it out of the daily rotation. */
+function copyBeforeUpgrade(db, file) {
+  const cols = db.prepare('PRAGMA table_info(transactions)').all().map(c => c.name);
+  if (file === ':memory:' || !cols.length || cols.includes('is_split')) return;
+  const dir = path.join(path.dirname(file), 'backups'), dest = path.join(dir, `before-redesign-${path.basename(file)}`);
+  if (fs.existsSync(dest)) return;
+  fs.mkdirSync(dir, { recursive: true });
+  db.prepare('VACUUM INTO ?').run(dest); // includes anything still in the write-ahead log
 }
 
 /** Add columns introduced after the first release to existing databases. */

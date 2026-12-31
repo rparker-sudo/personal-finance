@@ -147,6 +147,7 @@ The net worth chart uses the balances the app records each day. For days before 
 
 - `data/budget-<env>.db`: everything, including Plaid access tokens. They're stored unencrypted, so keep full-disk encryption (FileVault or BitLocker) turned on.
 - `data/backups/`: daily copies. To restore, stop the app and copy a backup over the database file.
+- `data/backups/before-redesign-*.db`: a copy made once, just before the 2026 redesign upgraded your database. It's never deleted automatically.
 - **Settings → Export transactions** downloads a CSV of all transactions.
 
 ## Security notes

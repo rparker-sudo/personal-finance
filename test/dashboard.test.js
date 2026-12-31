@@ -228,3 +228,17 @@ test('transaction totals follow the filters and skip hidden duplicates', async t
   assert.deepEqual((await call('GET', '/api/transactions/summary?month=2026-11&showDuplicates=1')).body, { count: 3, inflow: 100, outflow: 40 });
   assert.deepEqual((await call('GET', '/api/transactions/summary?category=Dining')).body, { count: 2, inflow: 0, outflow: 47 });
 });
+
+test('an untouched copy is saved once before an old database is upgraded', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'budget-upgrade-')), file = path.join(dir, 'budget-sandbox.db');
+  const old = new Database(file);
+  old.exec("CREATE TABLE transactions (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO transactions (note) VALUES ('mine')");
+  old.close();
+  try { openDb(file).close(); } catch { /* this toy table can't be upgraded; the copy must exist anyway */ }
+  const copy = new Database(path.join(dir, 'backups', 'before-redesign-budget-sandbox.db'), { readonly: true });
+  assert.deepEqual(copy.prepare('SELECT * FROM transactions').all(), [{ id: 1, note: 'mine' }]);
+  copy.close();
+  const fresh = path.join(dir, 'fresh', 'budget-sandbox.db');
+  openDb(fresh).close();
+  assert.equal(fs.existsSync(path.join(dir, 'fresh', 'backups')), false);
+});
