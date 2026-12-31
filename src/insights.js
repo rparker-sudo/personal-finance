@@ -5,6 +5,7 @@
  */
 const { budgetReport, monthAdd } = require('./reports');
 const cashflow = require('./cashflow');
+const { reportTx } = require('./db');
 const { listFunds } = require('./funds');
 
 const r2 = n => Math.round((n || 0) * 100) / 100;
@@ -29,13 +30,15 @@ function insights(db, { today = todayStr() } = {}) {
 
   // This month: over budget, and on pace to go over (variable categories only).
   for (const r of cur.rows) {
-    if (r.fund || r.budget === null || r.budget <= 0) continue; // funds are checked below
-    if (r.spent > r.budget) {
-      out.push({ level: 'alert', title: `${r.category} is ${money(r.spent - r.budget)} over budget`,
-        detail: `${money(r.spent)} spent of ${money(r.budget)} in ${mName(month)}.`, link: `#transactions?category=${encodeURIComponent(r.category)}` });
-    } else if (!billCats.has(r.category) && frac >= 0.2 && frac < 0.95 && r.spent / frac > r.budget * 1.1) {
+    if (r.fund) continue; // checked below
+    if (r.available === null || (r.available <= 0 && !r.rolloverOn)) continue;
+    const cap = r.available; // includes any rollover
+    if (r.spent > cap) {
+      out.push({ level: 'alert', title: `${r.category} is ${money(r.spent - cap)} over budget`,
+        detail: `${money(r.spent)} spent of ${cap < 0 ? '−' : ''}${money(cap)} in ${mName(month)}.`, link: `#transactions?category=${encodeURIComponent(r.category)}` });
+    } else if (!billCats.has(r.category) && frac >= 0.2 && frac < 0.95 && r.spent / frac > cap * 1.1) {
       out.push({ level: 'warn', title: `${r.category} is on pace to go over`,
-        detail: `${money(r.spent)} spent ${Math.round(frac * 100)}% of the way through ${mName(month)}; at this pace ≈ ${money(r.spent / frac)} vs ${money(r.budget)} budget. ${money(r.budget - r.spent)} left.`,
+        detail: `${money(r.spent)} spent ${Math.round(frac * 100)}% of the way through ${mName(month)}; at this pace ≈ ${money(r.spent / frac)} vs ${money(cap)} budget. ${money(cap - r.spent)} left.`,
         link: `#transactions?category=${encodeURIComponent(r.category)}` });
     }
   }
@@ -89,17 +92,17 @@ function insights(db, { today = todayStr() } = {}) {
   for (const f of funds) {
     if (f.toMove > 0) {
       out.push({ level: 'warn', title: `Move ${money(f.toMove)} out of your ${f.name} vault`,
-        detail: `The bill has been paid, so this money is free to ${f.returnsToCash ? 'move to checking and pay the card' : 'use'}. It's marked done when the transfer shows up, or mark it yourself.`, link: '#cashflow' });
+        detail: `The bill has been paid, so this money is free to ${f.returnsToCash ? 'move to checking and pay the card' : 'use'}. It's marked done when the transfer shows up, or mark it yourself.`, link: '#goals' });
     }
     if (f.available < 0) {
-      out.push({ level: 'alert', title: `${f.name} fund came up ${money(f.available)} short`, detail: 'More was spent than had been set aside. The next deposits make up the difference.', link: '#cashflow' });
+      out.push({ level: 'alert', title: `${f.name} fund came up ${money(f.available)} short`, detail: 'More was spent than had been set aside. The next deposits make up the difference.', link: '#goals' });
     }
     if (f.shortfall) {
       const s = f.shortfall;
       out.push({ level: 'warn', title: `${f.name} fund will be ${money(s.amount)} short on ${fmtDay(s.date)}`,
-        detail: f.suggestedMonthly ? `Add ${money(f.topUp)} once, or set aside ${money(f.suggestedMonthly)}/month instead of ${money(f.monthly_amount)}.` : `No deposits are left before then, so add ${money(f.topUp)} yourself.`, link: '#cashflow' });
+        detail: f.suggestedMonthly ? `Add ${money(f.topUp)} once, or set aside ${money(f.suggestedMonthly)}/month instead of ${money(f.monthly_amount)}.` : `No deposits are left before then, so add ${money(f.topUp)} yourself.`, link: '#goals' });
     } else if (f.nextBill && f.nextBill.date <= cashflow.addDays(today, 30)) {
-      out.push({ level: 'good', title: `${f.nextBill.name} (${money(f.nextBill.amount)}) is covered`, detail: `Due ${fmtDay(f.nextBill.date)}, paid from your ${f.name} fund.`, link: '#cashflow' });
+      out.push({ level: 'good', title: `${f.nextBill.name} (${money(f.nextBill.amount)}) is covered`, detail: `Due ${fmtDay(f.nextBill.date)}, paid from your ${f.name} fund.`, link: '#goals' });
     }
     if (f.misfiled) {
       out.push({ level: 'warn', title: `Is this your ${f.name} payment?`,
@@ -112,13 +115,13 @@ function insights(db, { today = todayStr() } = {}) {
     const inIt = funds.filter(f => f.account_id === id), total = r2(inIt.reduce((s, f) => s + f.vault, 0)), bal = inIt[0].account_balance;
     if (bal !== null && total > bal + 1) {
       out.push({ level: 'warn', title: `${inIt[0].account_name} holds less than your set-aside funds`,
-        detail: `Funds add up to ${money(total)}, but the account has ${money(bal)}. Check what each vault really holds and update it.`, link: '#cashflow' });
+        detail: `Funds add up to ${money(total)}, but the account has ${money(bal)}. Check what each vault really holds and update it.`, link: '#goals' });
     }
   }
 
   // Reimbursable spending vs reimbursements received (last 90 days).
   const reimb = db.prepare(`SELECT c.role, SUM(t.amount) total FROM transactions t JOIN categories c ON c.name = t.category
-    WHERE t.duplicate_of IS NULL AND t.date >= date(?, '-90 day') AND c.role IN ('reimbursable', 'reimbursement') GROUP BY c.role`).all(today);
+    WHERE ${reportTx('t')} AND t.date >= date(?, '-90 day') AND c.role IN ('reimbursable', 'reimbursement') GROUP BY c.role`).all(today);
   const spentR = -(reimb.find(r => r.role === 'reimbursable')?.total || 0), gotR = reimb.find(r => r.role === 'reimbursement')?.total || 0;
   if (spentR - gotR > 50) {
     out.push({ level: 'info', title: `About ${money(spentR - gotR)} in reimbursable spending isn't reimbursed yet`,
@@ -129,7 +132,7 @@ function insights(db, { today = todayStr() } = {}) {
   const subCat = db.prepare(`SELECT name FROM categories WHERE kind = 'expense' AND archived = 0 AND name LIKE '%subscri%'`).get()?.name;
   if (subCat) {
     const subs = db.prepare(`SELECT date, -amount amt, COALESCE(merchant, description) who FROM transactions
-      WHERE duplicate_of IS NULL AND category = ? AND amount < 0 AND date >= date(?, '-13 month') ORDER BY date`).all(subCat, today);
+      WHERE ${reportTx()} AND category = ? AND amount < 0 AND date >= date(?, '-13 month') ORDER BY date`).all(subCat, today);
     const byWho = new Map();
     for (const s of subs) { const k = s.who.toLowerCase().replace(/[^a-z ]/g, '').trim().split(' ').slice(0, 2).join(' '); if (!byWho.has(k)) byWho.set(k, []); byWho.get(k).push(s); }
     const annual = [], fresh = [];
@@ -141,7 +144,7 @@ function insights(db, { today = todayStr() } = {}) {
     if (annual.length) {
       out.push({ level: 'info', title: `${annual.length} yearly subscription charge(s): ${money(annual.reduce((s, a) => s + a.amt, 0))} a year`,
         detail: annual.map(a => `${a.who} ${money(a.amt)} (${mName(a.date.slice(0, 7))})`).join(', ') + `. These land in one month and blow that month's budget. Set aside about ${money(annual.reduce((s, a) => s + a.amt, 0) / 12)}/month, or add them as yearly bills.`,
-        link: '#cashflow' });
+        link: '#recurring' });
     }
     if (fresh.length) {
       out.push({ level: 'info', title: `New subscription(s) since last month`, detail: fresh.map(a => `${a.who} ${money(a.amt)}`).join(', ') + '. Still want them?', link: `#transactions?category=${encodeURIComponent(subCat)}` });
@@ -167,15 +170,15 @@ function insights(db, { today = todayStr() } = {}) {
   const proj = cashflow.projection(db, { days: 45, today });
   if (proj.lowest.balance < 0) {
     out.push({ level: 'alert', title: `Spending cash is projected to go negative on ${fmtDay(proj.lowest.date)}`,
-      detail: `Lowest projected balance −${money(proj.lowest.balance)} after scheduled bills and card payments. Move money in before then.`, link: '#cashflow' });
+      detail: `Lowest projected balance −${money(proj.lowest.balance)} after scheduled bills and card payments. Move money in before then.`, link: '#forecast' });
   } else if (proj.startBalance > 0 && proj.lowest.balance < Math.max(500, proj.startBalance * 0.1)) {
     out.push({ level: 'warn', title: `Checking gets thin around ${proj.lowest.date}`,
-      detail: `Projected low point ${money(proj.lowest.balance)}.`, link: '#cashflow' });
+      detail: `Projected low point ${money(proj.lowest.balance)}.`, link: '#forecast' });
   }
   const soon = proj.events.filter(e => e.kind === 'card' && e.date <= cashflow.addDays(today, 7) && !/still open/.test(e.label));
-  for (const e of soon) out.push({ level: 'info', title: `${e.label.replace(' payment', '')} payment due ${e.date}`, detail: `About ${money(-e.amount)} (estimated from your statement).`, link: '#cashflow' });
+  for (const e of soon) out.push({ level: 'info', title: `${e.label.replace(' payment', '')} payment due ${e.date}`, detail: `About ${money(-e.amount)} (estimated from your statement).`, link: '#forecast' });
 
-  const unc = db.prepare(`SELECT COUNT(*) n FROM transactions WHERE duplicate_of IS NULL AND category = 'Uncategorized' AND date >= date(?, '-60 day')`).get(today).n;
+  const unc = db.prepare(`SELECT COUNT(*) n FROM transactions WHERE ${reportTx()} AND category = 'Uncategorized' AND date >= date(?, '-60 day')`).get(today).n;
   if (unc) out.push({ level: 'info', title: `${unc} transaction(s) need a category`, detail: 'Budgets are only as accurate as the categories.', link: '#transactions?category=Uncategorized' });
 
   const order = { alert: 0, warn: 1, good: 2, info: 3 };
